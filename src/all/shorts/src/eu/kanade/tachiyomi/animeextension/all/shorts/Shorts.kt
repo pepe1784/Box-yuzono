@@ -263,8 +263,7 @@ class Shorts :
         )
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> =
-        throw UnsupportedOperationException()
+    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
 
     // =============================== Video ================================
 
@@ -294,10 +293,11 @@ class Shorts :
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(SortFilter())
 
-    private class SortFilter : AnimeFilter.Select<String>(
-        "Orden",
-        arrayOf("Relevancia", "Recientes", "Semana"),
-    )
+    private class SortFilter :
+        AnimeFilter.Select<String>(
+            "Orden",
+            arrayOf("Relevancia", "Recientes", "Semana"),
+        )
 
     private data class SectionQuery(val query: String, val params: String)
 
@@ -338,8 +338,7 @@ class Shorts :
         else -> this
     }
 
-    private fun JsonObject?.strOrNull(key: String): String? =
-        this?.get(key)?.let { (it as? JsonPrimitive)?.contentOrNull }
+    private fun JsonObject?.strOrNull(key: String): String? = this?.get(key)?.let { (it as? JsonPrimitive)?.contentOrNull }
 
     companion object {
         private const val TAG = "Shorts"
