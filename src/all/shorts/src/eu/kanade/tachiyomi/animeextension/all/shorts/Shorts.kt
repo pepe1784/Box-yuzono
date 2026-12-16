@@ -176,8 +176,7 @@ class Shorts :
         else -> "shorts"
     }
 
-    private fun channelOf(filters: AnimeFilterList): String? =
-        filters.filterIsInstance<ChannelFilter>().firstOrNull()?.state?.trim()?.takeIf { it.isNotEmpty() }
+    private fun channelOf(filters: AnimeFilterList): String? = filters.filterIsInstance<ChannelFilter>().firstOrNull()?.state?.trim()?.takeIf { it.isNotEmpty() }
 
     private suspend fun loadCarouselPage(
         feedKey: String,
@@ -240,19 +239,18 @@ class Shorts :
         return trimmed
     }
 
-    private suspend fun loadChannelCarouselPage(channelId: String, page: Int): CarouselPage =
-        withContext(Dispatchers.IO) {
-            val feedKey = "channel|$channelId"
-            val listing = fetchChannelListing(channelId, feedKey, page)
-            val entries = listing.entries
-                .filter { it.kind == InnerTube.Kind.VIDEO && it.isShort }
-                .map { it.copy(channelId = channelId) }
-            val hydrated = hydrateChannels(entries)
-            CarouselPage(
-                items = hydrated.map { it.toFeedItem() },
-                hasNextPage = listing.continuation != null,
-            )
-        }
+    private suspend fun loadChannelCarouselPage(channelId: String, page: Int): CarouselPage = withContext(Dispatchers.IO) {
+        val feedKey = "channel|$channelId"
+        val listing = fetchChannelListing(channelId, feedKey, page)
+        val entries = listing.entries
+            .filter { it.kind == InnerTube.Kind.VIDEO && it.isShort }
+            .map { it.copy(channelId = channelId) }
+        val hydrated = hydrateChannels(entries)
+        CarouselPage(
+            items = hydrated.map { it.toFeedItem() },
+            hasNextPage = listing.continuation != null,
+        )
+    }
 
     private fun fetchChannelListing(channelId: String, feedKey: String, page: Int): InnerTube.Listing {
         val pageNo = page.coerceAtLeast(1)
@@ -315,30 +313,29 @@ class Shorts :
         }
     }
 
-    private suspend fun hydrateChannels(entries: List<InnerTube.Entry>): List<InnerTube.Entry> =
-        withContext(Dispatchers.IO) {
-            val channelIds = entries.mapNotNull { it.channelId?.takeIf(String::isNotBlank) }.distinct()
-            val missing = channelIds.filter { !channelCache.containsKey(it) }
-            if (missing.isNotEmpty()) {
-                val semaphore = Semaphore(CHANNEL_HYDRATION_PARALLELISM)
-                coroutineScope {
-                    missing.map { channelId ->
-                        async {
-                            semaphore.withPermit { fetchChannelInfo(channelId) }
-                        }
-                    }.awaitAll()
-                }
-            }
-            entries.map { entry ->
-                val channelId = entry.channelId?.takeIf { it.isNotBlank() } ?: return@map entry
-                val info = channelCache[channelId] ?: ChannelInfo(channelId, "", "")
-                entry.copy(
-                    author = info.title.ifBlank { channelId },
-                    authorUrl = InnerTube.channelUrl(channelId),
-                    authorAvatar = info.avatar.ifBlank { entry.authorAvatar.orEmpty() },
-                )
+    private suspend fun hydrateChannels(entries: List<InnerTube.Entry>): List<InnerTube.Entry> = withContext(Dispatchers.IO) {
+        val channelIds = entries.mapNotNull { it.channelId?.takeIf(String::isNotBlank) }.distinct()
+        val missing = channelIds.filter { !channelCache.containsKey(it) }
+        if (missing.isNotEmpty()) {
+            val semaphore = Semaphore(CHANNEL_HYDRATION_PARALLELISM)
+            coroutineScope {
+                missing.map { channelId ->
+                    async {
+                        semaphore.withPermit { fetchChannelInfo(channelId) }
+                    }
+                }.awaitAll()
             }
         }
+        entries.map { entry ->
+            val channelId = entry.channelId?.takeIf { it.isNotBlank() } ?: return@map entry
+            val info = channelCache[channelId] ?: ChannelInfo(channelId, "", "")
+            entry.copy(
+                author = info.title.ifBlank { channelId },
+                authorUrl = InnerTube.channelUrl(channelId),
+                authorAvatar = info.avatar.ifBlank { entry.authorAvatar.orEmpty() },
+            )
+        }
+    }
 
     private fun fetchChannelInfo(channelId: String): ChannelInfo {
         channelCache[channelId]?.let { return it }
