@@ -17,6 +17,11 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import keiyoushi.utils.getPreferencesLazy
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -27,6 +32,8 @@ import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -65,6 +72,15 @@ class Shorts :
     private val pagePlayer by lazy { PagePlayer() }
     private val json = Json { ignoreUnknownKeys = true }
 
+    /** Channel metadata already fetched, keyed by channel id. */
+    private val channelCache = ConcurrentHashMap<String, ChannelInfo>()
+
+    /** Resolved channel ids for handles/names, keyed by the normalized filter text. */
+    private val resolvedChannelIds = ConcurrentHashMap<String, String>()
+
+    /** Browse continuation tokens for channel Shorts pages, keyed `feedKey|page`. */
+    private val channelTokens = ConcurrentHashMap<String, String>()
+
     private fun innertubeHeaders(spec: ClientSpec): Headers = headersBuilder().apply {
         set("User-Agent", spec.userAgent)
         set("Content-Type", "application/json")
@@ -93,10 +109,16 @@ class Shorts :
         page: Int,
         filters: AnimeFilterList,
     ): CarouselPage {
-        val section = sectionQuery(sectionId ?: "shorts")
-        val params = paramsFor(section.params, filters)
-        val feedKey = "shorts|${sectionId.orEmpty()}|$params|${section.query}"
-        return loadCarouselPage(feedKey, page.coerceAtLeast(1), section.query, params)
+        val pageNo = page.coerceAtLeast(1)
+        val channel = channelOf(filters)
+        if (channel != null) {
+            val channelId = resolveChannelId(channel) ?: return CarouselPage(emptyList(), false)
+            return loadChannelCarouselPage(channelId, pageNo)
+        }
+        val section = sectionId ?: "shorts"
+        val query = sectionQuery(section)
+        val feedKey = "shorts|$section|${InnerTube.PARAMS_SHORTS}|$query"
+        return loadCarouselPage(feedKey, pageNo, query, InnerTube.PARAMS_SHORTS)
     }
 
     override suspend fun searchCarousel(
@@ -105,6 +127,15 @@ class Shorts :
         page: Int,
         filters: AnimeFilterList,
     ): CarouselPage {
+        val pageNo = page.coerceAtLeast(1)
+        val channel = channelOf(filters)
+        if (channel != null) {
+            val channelId = resolveChannelId(channel) ?: return CarouselPage(emptyList(), false)
+            val loaded = loadChannelCarouselPage(channelId, pageNo)
+            val needle = query.trim()
+            if (needle.isEmpty()) return loaded
+            return loaded.copy(items = loaded.items.filter { it.title.contains(needle, ignoreCase = true) })
+        }
         val keywords = sectionIds.mapNotNull { id ->
             when (id) {
                 "music" -> "music"
@@ -114,20 +145,15 @@ class Shorts :
                 else -> null
             }
         }.distinct()
-        val params = paramsFor(InnerTube.PARAMS_VIDEOS, filters)
         val fullQuery = buildString {
             append(query.trim())
             if (keywords.isNotEmpty()) {
                 if (isNotEmpty()) append(' ')
                 append(keywords.joinToString(" "))
             }
-            if (!contains("#shorts", ignoreCase = true)) {
-                if (isNotEmpty()) append(' ')
-                append("#shorts")
-            }
-        }
-        val feedKey = "shorts-search|$params|$fullQuery"
-        return loadCarouselPage(feedKey, page.coerceAtLeast(1), fullQuery, params)
+        }.trim().ifEmpty { "shorts" }
+        val feedKey = "shorts-search|${InnerTube.PARAMS_SHORTS}|$fullQuery"
+        return loadCarouselPage(feedKey, pageNo, fullQuery, InnerTube.PARAMS_SHORTS)
     }
 
     override suspend fun onCarouselAction(
@@ -142,22 +168,16 @@ class Shorts :
         }
     }
 
-    private fun sectionQuery(sectionId: String): SectionQuery = when (sectionId) {
-        "trending" -> SectionQuery("#shorts trending", InnerTube.PARAMS_POPULAR)
-        "recent" -> SectionQuery("#shorts", InnerTube.PARAMS_RECENT)
-        "music" -> SectionQuery("#shorts music", InnerTube.PARAMS_VIDEOS)
-        "gaming" -> SectionQuery("#shorts gaming", InnerTube.PARAMS_VIDEOS)
-        else -> SectionQuery("#shorts", InnerTube.PARAMS_VIDEOS)
+    private fun sectionQuery(sectionId: String): String = when (sectionId) {
+        "trending" -> "trending"
+        "recent" -> "recent"
+        "music" -> "music"
+        "gaming" -> "gaming"
+        else -> "shorts"
     }
 
-    private fun paramsFor(baseParams: String, filters: AnimeFilterList): String {
-        val sortState = (filters.firstOrNull { it is SortFilter } as? SortFilter)?.state ?: 0
-        return when (sortState) {
-            1 -> InnerTube.PARAMS_RECENT
-            2 -> InnerTube.PARAMS_WEEK
-            else -> baseParams
-        }
-    }
+    private fun channelOf(filters: AnimeFilterList): String? =
+        filters.filterIsInstance<ChannelFilter>().firstOrNull()?.state?.trim()?.takeIf { it.isNotEmpty() }
 
     private suspend fun loadCarouselPage(
         feedKey: String,
@@ -172,38 +192,194 @@ class Shorts :
             val pageNo = response.request.header(InnerTube.HEADER_PAGE)?.toIntOrNull() ?: page
             val listing = innerTube.parseListing(response.body.string().orEmpty())
             if (feed != null) innerTube.rememberFeedPage(feed, pageNo, listing.continuation)
+            val entries = listing.entries.filter { it.kind == InnerTube.Kind.VIDEO && it.isShort }
+            val hydrated = hydrateChannels(entries)
             CarouselPage(
-                items = listing.entries
-                    .filter { it.kind == InnerTube.Kind.VIDEO }
-                    .map { it.toFeedItem() },
+                items = hydrated.map { it.toFeedItem() },
                 hasNextPage = listing.continuation != null,
             )
         }
     }
 
+    // ============================== Channel feed =========================
+
+    private suspend fun resolveChannelId(input: String): String? = withContext(Dispatchers.IO) {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return@withContext null
+        extractChannelId(trimmed)?.let { return@withContext it }
+        val cacheKey = trimmed.lowercase(Locale.ROOT)
+        resolvedChannelIds[cacheKey]?.let { return@withContext it }
+        val query = channelSearchQuery(trimmed)
+        val resolved = runCatching {
+            val request = innerTube.searchRequest(query, InnerTube.PARAMS_CHANNELS)
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    null
+                } else {
+                    innerTube.parseListing(response.body.string().orEmpty())
+                        .entries
+                        .firstOrNull { it.kind == InnerTube.Kind.CHANNEL }
+                        ?.id
+                        ?.takeIf { it.isNotBlank() }
+                }
+            }
+        }.getOrNull()
+        if (resolved != null) resolvedChannelIds[cacheKey] = resolved
+        resolved
+    }
+
+    private fun channelSearchQuery(input: String): String {
+        val trimmed = input.trim()
+        Regex("youtube\\.com/@([^/?#]+)", RegexOption.IGNORE_CASE).find(trimmed)?.let {
+            return "@${it.groupValues[1]}"
+        }
+        Regex("youtube\\.com/(?:c|user)/([^/?#]+)", RegexOption.IGNORE_CASE).find(trimmed)?.let {
+            return it.groupValues[1]
+        }
+        if (trimmed.startsWith("channel:")) return trimmed.removePrefix("channel:").trim()
+        return trimmed
+    }
+
+    private suspend fun loadChannelCarouselPage(channelId: String, page: Int): CarouselPage =
+        withContext(Dispatchers.IO) {
+            val feedKey = "channel|$channelId"
+            val listing = fetchChannelListing(channelId, feedKey, page)
+            val entries = listing.entries
+                .filter { it.kind == InnerTube.Kind.VIDEO && it.isShort }
+                .map { it.copy(channelId = channelId) }
+            val hydrated = hydrateChannels(entries)
+            CarouselPage(
+                items = hydrated.map { it.toFeedItem() },
+                hasNextPage = listing.continuation != null,
+            )
+        }
+
+    private fun fetchChannelListing(channelId: String, feedKey: String, page: Int): InnerTube.Listing {
+        val pageNo = page.coerceAtLeast(1)
+        if (pageNo == 1) {
+            val listing = executeListing(innerTube.channelShortsRequest(channelId))
+            rememberChannelPage(feedKey, 1, listing.continuation)
+            return listing
+        }
+        val token = ensureChannelToken(channelId, feedKey, pageNo - 1)
+        if (token != null) {
+            val listing = runCatching { executeListing(innerTube.continuationRequest(token)) }.getOrNull()
+            if (listing != null) {
+                rememberChannelPage(feedKey, pageNo, listing.continuation)
+                return listing
+            }
+        }
+        // The continuation chain was lost or failed: page 1 is still a valid answer.
+        val listing = executeListing(innerTube.channelShortsRequest(channelId))
+        rememberChannelPage(feedKey, 1, listing.continuation)
+        return listing
+    }
+
+    private fun ensureChannelToken(channelId: String, feedKey: String, sourcePage: Int): String? {
+        if (sourcePage < 1 || sourcePage > MAX_CHANNEL_REBUILD_PAGES) return null
+        channelTokens["$feedKey|$sourcePage"]?.let { return it }
+        var token: String? = channelTokens["$feedKey|1"]
+        var page = 1
+        if (token == null) {
+            val listing = executeListing(innerTube.channelShortsRequest(channelId))
+            token = listing.continuation
+            rememberChannelPage(feedKey, 1, token)
+            if (sourcePage == 1 || token == null) return token
+        }
+        while (page < sourcePage) {
+            val current = token ?: return null
+            val listing = runCatching {
+                executeListing(innerTube.continuationRequest(current))
+            }.getOrNull() ?: return null
+            page += 1
+            token = listing.continuation
+            rememberChannelPage(feedKey, page, token)
+            if (page == sourcePage) return token
+            if (token == null) return null
+        }
+        return token
+    }
+
+    private fun rememberChannelPage(feedKey: String, page: Int, continuation: String?) {
+        if (continuation.isNullOrBlank()) {
+            channelTokens.remove("$feedKey|$page")
+        } else {
+            channelTokens["$feedKey|$page"] = continuation
+        }
+    }
+
+    private fun executeListing(request: Request): InnerTube.Listing {
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw Exception("Shorts HTTP ${response.code}")
+            return innerTube.parseListing(response.body.string().orEmpty())
+        }
+    }
+
+    private suspend fun hydrateChannels(entries: List<InnerTube.Entry>): List<InnerTube.Entry> =
+        withContext(Dispatchers.IO) {
+            val channelIds = entries.mapNotNull { it.channelId?.takeIf(String::isNotBlank) }.distinct()
+            val missing = channelIds.filter { !channelCache.containsKey(it) }
+            if (missing.isNotEmpty()) {
+                val semaphore = Semaphore(CHANNEL_HYDRATION_PARALLELISM)
+                coroutineScope {
+                    missing.map { channelId ->
+                        async {
+                            semaphore.withPermit { fetchChannelInfo(channelId) }
+                        }
+                    }.awaitAll()
+                }
+            }
+            entries.map { entry ->
+                val channelId = entry.channelId?.takeIf { it.isNotBlank() } ?: return@map entry
+                val info = channelCache[channelId] ?: ChannelInfo(channelId, "", "")
+                entry.copy(
+                    author = info.title.ifBlank { channelId },
+                    authorUrl = InnerTube.channelUrl(channelId),
+                    authorAvatar = info.avatar.ifBlank { entry.authorAvatar.orEmpty() },
+                )
+            }
+        }
+
+    private fun fetchChannelInfo(channelId: String): ChannelInfo {
+        channelCache[channelId]?.let { return it }
+        val metadata = runCatching {
+            val request = innerTube.channelMetadataRequest(channelId)
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    null
+                } else {
+                    innerTube.parseMetadata(response.body.string().orEmpty())
+                }
+            }
+        }.getOrNull()
+        val info = ChannelInfo(
+            title = metadata?.title?.takeIf { it.isNotBlank() } ?: channelId,
+            avatar = metadata?.thumbnail.orEmpty().asAbsoluteUrl(),
+            description = metadata?.description.orEmpty(),
+        )
+        return channelCache.putIfAbsent(channelId, info) ?: info
+    }
+
     // ============================== Catalogue ==============================
 
-    override fun popularAnimeRequest(page: Int): Request {
-        val section = sectionQuery("shorts")
-        return innerTube.feedRequest("shorts-popular|${section.params}", page, section.query, section.params)
-    }
+    override fun popularAnimeRequest(page: Int): Request =
+        innerTube.feedRequest("shorts-popular", page, "shorts", InnerTube.PARAMS_SHORTS)
 
     override fun popularAnimeParse(response: Response): AnimesPage = parseAnimesPage(response)
 
-    override fun latestUpdatesRequest(page: Int): Request {
-        val section = sectionQuery("recent")
-        return innerTube.feedRequest("shorts-latest|${section.params}", page, section.query, section.params)
-    }
+    override fun latestUpdatesRequest(page: Int): Request =
+        innerTube.feedRequest("shorts-latest", page, "recent", InnerTube.PARAMS_SHORTS)
 
     override fun latestUpdatesParse(response: Response): AnimesPage = parseAnimesPage(response)
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val params = paramsFor(InnerTube.PARAMS_VIDEOS, filters)
-        val fullQuery = buildString {
-            append(query.trim().ifEmpty { "#shorts" })
-            if (!contains("#shorts", ignoreCase = true)) append(" #shorts")
-        }
-        return innerTube.feedRequest("shorts-search|$params|$fullQuery", page, fullQuery, params)
+        val text = query.trim().ifEmpty { "shorts" }
+        return innerTube.feedRequest(
+            "shorts-search|${InnerTube.PARAMS_SHORTS}|$text",
+            page,
+            text,
+            InnerTube.PARAMS_SHORTS,
+        )
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseAnimesPage(response)
@@ -215,7 +391,7 @@ class Shorts :
         val listing = innerTube.parseListing(body)
         if (feed != null) innerTube.rememberFeedPage(feed, page, listing.continuation)
         val animes = listing.entries
-            .filter { it.kind == InnerTube.Kind.VIDEO }
+            .filter { it.kind == InnerTube.Kind.VIDEO && it.isShort }
             .map { it.toSAnime() }
         return AnimesPage(animes, listing.continuation != null)
     }
@@ -223,6 +399,13 @@ class Shorts :
     // ============================== Details ==============================
 
     override fun animeDetailsRequest(anime: SAnime): Request {
+        val channelId = extractChannelId(anime.url)
+        if (channelId != null) {
+            return innerTube.channelMetadataRequest(channelId)
+                .newBuilder()
+                .header(HEADER_CHANNEL_ID, channelId)
+                .build()
+        }
         val videoId = extractVideoId(anime.url) ?: anime.url
         return innerTube.oembedRequest(videoId)
             .newBuilder()
@@ -231,21 +414,38 @@ class Shorts :
     }
 
     override fun animeDetailsParse(response: Response): SAnime {
+        val channelId = response.request.header(HEADER_CHANNEL_ID)
+        if (channelId != null) {
+            val body = response.use { runCatching { it.body.string() }.getOrNull() }.orEmpty()
+            val metadata = innerTube.parseMetadata(body)
+            val channelTitle = metadata?.title?.takeIf { it.isNotBlank() } ?: channelId
+            val channelAvatar = metadata?.thumbnail.orEmpty().asAbsoluteUrl()
+            val channelDescription = metadata?.description.orEmpty()
+            channelCache[channelId] = ChannelInfo(channelTitle, channelAvatar, channelDescription)
+            return SAnime.create().apply {
+                url = InnerTube.channelUrl(channelId)
+                title = channelTitle
+                author = channelTitle
+                thumbnail_url = channelAvatar
+                description = channelDescription
+                genre = "Shorts"
+            }
+        }
         val body = response.use { runCatching { it.body.string() }.getOrNull() }.orEmpty()
         val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
         val videoId = response.request.header(InnerTube.HEADER_VIDEO_ID)
             ?: extractVideoId(response.request.url.toString())
             ?: "short"
-        val title = obj.strOrNull("title")?.takeIf { it.isNotBlank() } ?: videoId
-        val author = obj.strOrNull("author_name").orEmpty()
+        val videoTitle = obj.strOrNull("title")?.takeIf { it.isNotBlank() } ?: videoId
+        val videoAuthor = obj.strOrNull("author_name").orEmpty()
         return SAnime.create().apply {
             url = InnerTube.watchUrl(videoId)
-            this.title = title
-            this.author = author
+            title = videoTitle
+            author = videoAuthor
             thumbnail_url = obj.strOrNull("thumbnail_url").orEmpty().asAbsoluteUrl().ifBlank {
                 "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
             }
-            description = listOf(author, "YouTube Short").filter { it.isNotBlank() }.joinToString("\n")
+            description = "YouTube Short"
             genre = "Shorts"
         }
     }
@@ -253,6 +453,19 @@ class Shorts :
     // ============================== Episodes ==============================
 
     override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+        val channelId = extractChannelId(anime.url)
+        if (channelId != null) {
+            return withContext(Dispatchers.IO) {
+                val entries = hydrateChannels(loadAllChannelShorts(channelId))
+                entries.mapIndexed { index, entry ->
+                    SEpisode.create().apply {
+                        url = InnerTube.watchUrl(entry.id)
+                        name = entry.title.ifBlank { entry.id }
+                        episode_number = (index + 1).toFloat()
+                    }
+                }
+            }
+        }
         val videoId = extractVideoId(anime.url) ?: return emptyList()
         return listOf(
             SEpisode.create().apply {
@@ -261,6 +474,27 @@ class Shorts :
                 episode_number = 1f
             },
         )
+    }
+
+    private fun loadAllChannelShorts(channelId: String): List<InnerTube.Entry> {
+        val entries = mutableListOf<InnerTube.Entry>()
+        fun collect(listing: InnerTube.Listing) {
+            listing.entries
+                .filter { it.kind == InnerTube.Kind.VIDEO && it.isShort }
+                .forEach { entries += it.copy(channelId = channelId) }
+        }
+        val first = executeListing(innerTube.channelShortsRequest(channelId))
+        collect(first)
+        var continuation = first.continuation
+        var pageNo = 1
+        while (continuation != null && pageNo < MAX_CHANNEL_EPISODE_PAGES) {
+            val token = continuation
+            val next = runCatching { executeListing(innerTube.continuationRequest(token)) }.getOrNull() ?: break
+            pageNo++
+            collect(next)
+            continuation = next.continuation
+        }
+        return entries.distinctBy { it.id }
     }
 
     override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
@@ -291,45 +525,55 @@ class Shorts :
 
     // ============================== Filters ===============================
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList(SortFilter())
+    override fun getFilterList(): AnimeFilterList = AnimeFilterList(ChannelFilter())
 
-    private class SortFilter :
-        AnimeFilter.Select<String>(
-            "Orden",
-            arrayOf("Relevancia", "Recientes", "Semana"),
-        )
-
-    private data class SectionQuery(val query: String, val params: String)
+    private class ChannelFilter : AnimeFilter.Text("Canal", "")
 
     private fun InnerTube.Entry.toFeedItem(): CarouselFeedItem {
-        val url = InnerTube.watchUrl(id)
-        val cleanTitle = title.ifBlank { id }
+        val videoUrl = InnerTube.watchUrl(id)
+        val channel = channelId?.takeIf { it.isNotBlank() }
+        val entryUrl = authorUrl?.takeIf { it.isNotBlank() }
+            ?: channel?.let { InnerTube.channelUrl(it) }
+            ?: videoUrl
+        val videoThumb = thumbnail.asAbsoluteUrl().ifBlank { "https://i.ytimg.com/vi/$id/hqdefault.jpg" }
+        val avatar = authorAvatar.asAbsoluteUrl().ifBlank { videoThumb }
         return CarouselFeedItem(
             feedItemId = "yt:$id",
-            entryUrl = url,
-            episodeUrl = url,
-            title = cleanTitle,
-            entryTitle = cleanTitle,
-            coverUrl = thumbnail.asAbsoluteUrl().ifBlank { "https://i.ytimg.com/vi/$id/hqdefault.jpg" },
+            entryUrl = entryUrl,
+            episodeUrl = videoUrl,
+            title = title.ifBlank { id },
+            entryTitle = author.ifBlank { "YouTube" },
+            coverUrl = avatar,
             episodeNumber = 1f,
-            description = listOf(author, description)
-                .filter { it.isNotBlank() }
-                .joinToString("\n")
-                .ifBlank { "YouTube Short" },
+            description = description.ifBlank { "YouTube Short" },
             genres = listOf("Shorts"),
+            thumbnailUrl = videoThumb,
         )
     }
 
     private fun InnerTube.Entry.toSAnime(): SAnime = SAnime.create().apply {
-        url = InnerTube.watchUrl(id)
-        title = this@toSAnime.title.ifBlank { id }
-        author = this@toSAnime.author
-        thumbnail_url = this@toSAnime.thumbnail.asAbsoluteUrl()
-            .ifBlank { "https://i.ytimg.com/vi/$id/hqdefault.jpg" }
-        description = listOf(this@toSAnime.author, this@toSAnime.description)
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
-        genre = "Shorts"
+        val videoUrl = InnerTube.watchUrl(this@toSAnime.id)
+        val videoThumb = this@toSAnime.thumbnail.asAbsoluteUrl()
+            .ifBlank { "https://i.ytimg.com/vi/${this@toSAnime.id}/hqdefault.jpg" }
+        val channel = this@toSAnime.channelId?.takeIf { it.isNotBlank() }
+        val hasChannel = channel != null ||
+            this@toSAnime.author.isNotBlank() ||
+            !this@toSAnime.authorUrl.isNullOrBlank()
+        if (hasChannel) {
+            this.url = channel?.let { InnerTube.channelUrl(it) }
+                ?: this@toSAnime.authorUrl?.takeIf { it.isNotBlank() }
+                ?: videoUrl
+            this.title = this@toSAnime.author.ifBlank { this@toSAnime.title }.ifBlank { this@toSAnime.id }
+            this.author = this@toSAnime.author
+            this.thumbnail_url = this@toSAnime.authorAvatar.asAbsoluteUrl().ifBlank { videoThumb }
+        } else {
+            this.url = videoUrl
+            this.title = this@toSAnime.title.ifBlank { this@toSAnime.id }
+            this.author = this@toSAnime.author
+            this.thumbnail_url = videoThumb
+        }
+        this.description = this@toSAnime.description
+        this.genre = "Shorts"
     }
 
     private fun String?.asAbsoluteUrl(): String = when {
@@ -340,9 +584,20 @@ class Shorts :
 
     private fun JsonObject?.strOrNull(key: String): String? = this?.get(key)?.let { (it as? JsonPrimitive)?.contentOrNull }
 
+    private data class ChannelInfo(
+        val title: String,
+        val avatar: String,
+        val description: String,
+    )
+
     companion object {
         private const val TAG = "Shorts"
         private const val CONSENT_COOKIE = "SOCS=CAESEwgDEgk0ODE3Nzk3NTQaAmVuIAEaBgiA_K-fBg"
+        private const val HEADER_CHANNEL_ID = "X-Shorts-Channel-Id"
+
+        private const val CHANNEL_HYDRATION_PARALLELISM = 4
+        private const val MAX_CHANNEL_REBUILD_PAGES = 8
+        private const val MAX_CHANNEL_EPISODE_PAGES = 4
 
         private const val PREFERRED_CLIENT = "auto"
         private const val PREFERRED_QUALITY = "1080"

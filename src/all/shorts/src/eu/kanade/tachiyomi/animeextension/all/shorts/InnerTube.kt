@@ -1,5 +1,6 @@
 ﻿package eu.kanade.tachiyomi.animeextension.all.shorts
 
+import android.util.Base64
 import android.util.Log
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -68,6 +69,12 @@ internal class InnerTube(
         const val PARAMS_PLAYLISTS = "EgIQAw=="
         const val PARAMS_CHANNEL_VIDEOS = "EgZ2aWRlb3PyBgQKAjoA"
 
+        /** Search filter for Shorts: real shorts come as shortsLockupViewModel. */
+        const val PARAMS_SHORTS = "EgIYAQ=="
+
+        /** Channel "Shorts" tab: browseId=channelId with these params. */
+        const val PARAMS_CHANNEL_SHORTS = "EgZzaG9ydHPyBgUKA5oBAA=="
+
         /**
          * Search params for the "Recientes" catalogue: videos uploaded today, in
          * relevance order. The `sortBy` field of the search params is ignored by
@@ -135,6 +142,8 @@ internal class InnerTube(
         }
 
         fun watchUrl(videoId: String): String = "$BASE_URL/watch?v=$videoId"
+
+        fun channelUrl(channelId: String): String = "$BASE_URL/channel/$channelId"
 
         private val JSON = Json { ignoreUnknownKeys = true }
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -300,6 +309,10 @@ internal class InnerTube(
         val author: String,
         val thumbnail: String,
         val description: String,
+        val channelId: String? = null,
+        val authorUrl: String? = null,
+        val authorAvatar: String? = null,
+        val isShort: Boolean = false,
     )
 
     internal data class Listing(val entries: List<Entry>, val continuation: String?)
@@ -585,6 +598,10 @@ internal class InnerTube(
 
     fun channelVideosRequest(channelId: String): Request = browseRequest(channelId, PARAMS_CHANNEL_VIDEOS)
 
+    fun channelMetadataRequest(channelId: String): Request = browseRequest(channelId)
+
+    fun channelShortsRequest(channelId: String): Request = browseRequest(channelId, PARAMS_CHANNEL_SHORTS)
+
     fun continuationRequest(token: String): Request {
         val body = buildJsonObject {
             put("context", context(WEB))
@@ -707,7 +724,8 @@ internal class InnerTube(
     }
 
     private fun parseRenderer(key: String, renderer: JsonObject): Entry? = when (key) {
-        "videoRenderer", "gridVideoRenderer", "reelItemRenderer" -> parseVideoRenderer(renderer)
+        "videoRenderer", "gridVideoRenderer" -> parseVideoRenderer(renderer)
+        "reelItemRenderer" -> parseReelItemRenderer(renderer)
         "playlistVideoRenderer" -> parsePlaylistVideoRenderer(renderer)
         "playlistRenderer" -> parsePlaylistRenderer(renderer)
         "channelRenderer" -> parseChannelRenderer(renderer)
@@ -728,6 +746,32 @@ internal class InnerTube(
         val duration = renderer.obj("lengthText").text().orEmpty()
         val published = renderer.obj("publishedTimeText").text().orEmpty()
         return Entry(id, Kind.VIDEO, title, author, thumbnail, joinInfo(duration, published))
+    }
+
+    private fun parseReelItemRenderer(renderer: JsonObject): Entry? {
+        val endpoint = renderer.obj("navigationEndpoint")?.obj("reelWatchEndpoint")
+        val id = renderer.str("videoId")?.takeIf { it.isNotBlank() }
+            ?: endpoint?.str("videoId")
+            ?: return null
+        val title = renderer.obj("headline").text()
+            ?: renderer.obj("title").text()
+            ?: renderer.str("accessibilityText")?.substringBefore(",")
+            ?: id
+        val views = renderer.obj("viewCountText").text().orEmpty()
+        val thumbnail = renderer.obj("thumbnail").thumbUrl()
+            ?: endpoint?.obj("thumbnail")?.thumbUrl()
+            ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+        val channelId = extractChannelIdFromReelParams(endpoint?.str("params"))
+        return Entry(
+            id = id,
+            kind = Kind.VIDEO,
+            title = title,
+            author = "",
+            thumbnail = thumbnail,
+            description = views,
+            channelId = channelId,
+            isShort = true,
+        )
     }
 
     private fun parsePlaylistVideoRenderer(renderer: JsonObject): Entry? {
@@ -807,17 +851,30 @@ internal class InnerTube(
 
     private fun parseShortsLockup(shorts: JsonObject): Entry? {
         val reel = shorts.obj("onTap")?.obj("innertubeCommand")?.obj("reelWatchEndpoint")
+            ?: shorts.obj("navigationEndpoint")?.obj("reelWatchEndpoint")
         val id = shorts.str("entityId")?.removePrefix("shorts-shelf-item-")
             ?: reel?.str("videoId")
             ?: return null
         val overlay = shorts.obj("overlayMetadata")
         val title = overlay?.obj("primaryText").text()
             ?: shorts.str("accessibilityText")?.substringBefore(",")
+            ?: shorts.str("accessibilityText")
             ?: id
         val views = overlay?.obj("secondaryText").text().orEmpty()
         val thumbnail = reel?.obj("thumbnail")?.thumbUrl()
+            ?: shorts.obj("thumbnail")?.thumbUrl()
             ?: "https://i.ytimg.com/vi/$id/hqdefault.jpg"
-        return Entry(id, Kind.VIDEO, title, "", thumbnail, views)
+        val channelId = extractChannelIdFromReelParams(reel?.str("params"))
+        return Entry(
+            id = id,
+            kind = Kind.VIDEO,
+            title = title,
+            author = "",
+            thumbnail = thumbnail,
+            description = views,
+            channelId = channelId,
+            isShort = true,
+        )
     }
 
     fun parseMetadata(body: String): Metadata? {
@@ -845,7 +902,7 @@ internal class InnerTube(
         if (channel != null) {
             return Metadata(
                 title = channel.str("title").orEmpty(),
-                author = channel.str("vanityChannelUrl").orEmpty(),
+                author = channel.str("vanityChannelUrl").orEmpty().replaceFirst("http://", "https://"),
                 thumbnail = channel.obj("avatar")?.thumbUrl().orEmpty(),
                 description = channel.str("description").orEmpty(),
             )
@@ -1784,9 +1841,43 @@ internal fun extractPlaylistId(text: String): String? {
 
 internal fun extractChannelId(text: String): String? {
     val trimmed = text.trim()
-    Regex("youtube\\.com/channel/(UC[A-Za-z0-9_-]{22})").find(trimmed)?.let { return it.groupValues[1] }
-    if (trimmed.startsWith("channel:")) return trimmed.removePrefix("channel:").trim().takeIf { it.isNotEmpty() }
+    if (trimmed.isEmpty()) return null
+    Regex("(?:youtube\\.com|youtu\\.be)/channel/(UC[A-Za-z0-9_-]{22})").find(trimmed)?.let { return it.groupValues[1] }
+    if (trimmed.startsWith("channel:")) {
+        val rest = trimmed.removePrefix("channel:").trim()
+        Regex("UC[A-Za-z0-9_-]{22}").find(rest)?.let { return it.value }
+        return null
+    }
+    if (trimmed.matches(Regex("UC[A-Za-z0-9_-]{22}"))) return trimmed
+    if (trimmed.contains("youtube.com/") || trimmed.contains("youtu.be/")) {
+        Regex("UC[A-Za-z0-9_-]{22}").find(trimmed)?.let { return it.value }
+    }
     return null
+}
+
+/**
+ * Reads the channel id embedded in a `reelWatchEndpoint.params` value: URL-encoded
+ * base64 whose decoded bytes carry a `UC...` channel id.
+ */
+internal fun extractChannelIdFromReelParams(params: String?): String? {
+    if (params.isNullOrBlank()) return null
+    val decodedParam = runCatching {
+        java.net.URLDecoder.decode(params.replace("+", "%2B"), "UTF-8")
+    }.getOrDefault(params)
+    val decodedBase64 = runCatching {
+        val compact = decodedParam.filterNot { it.isWhitespace() }
+        if (compact.isEmpty()) return@runCatching ""
+        val padded = compact + "=".repeat((4 - compact.length % 4) % 4)
+        val bytes = runCatching {
+            Base64.decode(padded, Base64.URL_SAFE or Base64.NO_WRAP)
+        }.recoverCatching {
+            Base64.decode(padded, Base64.DEFAULT)
+        }.getOrNull()
+        bytes?.let { String(it, Charsets.UTF_8) }.orEmpty()
+    }.getOrDefault("")
+    val haystack = decodedBase64.ifEmpty { decodedParam }
+    return Regex("UC[A-Za-z0-9_-]{22}").find(haystack)?.value
+        ?: Regex("UC[A-Za-z0-9_-]{22}").find(params)?.value
 }
 
 internal fun InnerTube.Target.encode(): String = when (kind) {
