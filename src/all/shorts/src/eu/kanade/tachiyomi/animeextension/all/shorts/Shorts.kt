@@ -359,13 +359,11 @@ class Shorts :
 
     // ============================== Catalogue ==============================
 
-    override fun popularAnimeRequest(page: Int): Request =
-        innerTube.feedRequest("shorts-popular", page, "shorts", InnerTube.PARAMS_SHORTS)
+    override fun popularAnimeRequest(page: Int): Request = innerTube.feedRequest("shorts-popular", page, "shorts", InnerTube.PARAMS_SHORTS)
 
     override fun popularAnimeParse(response: Response): AnimesPage = parseAnimesPage(response)
 
-    override fun latestUpdatesRequest(page: Int): Request =
-        innerTube.feedRequest("shorts-latest", page, "recent", InnerTube.PARAMS_SHORTS)
+    override fun latestUpdatesRequest(page: Int): Request = innerTube.feedRequest("shorts-latest", page, "recent", InnerTube.PARAMS_SHORTS)
 
     override fun latestUpdatesParse(response: Response): AnimesPage = parseAnimesPage(response)
 
