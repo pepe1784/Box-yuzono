@@ -37,6 +37,7 @@ rootProject.name = "box"
 loadIndividualExtension("all", "box")
 loadIndividualExtension("all", "inbox")
 loadIndividualExtension("all", "onbox")
+loadIndividualExtension("all", "shorts")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
