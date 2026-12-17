@@ -276,8 +276,7 @@ class Shorts :
         editor.apply()
     }
 
-    private fun fallbackProfileTitle(entryUrl: String): String =
-        entryUrl.substringAfterLast('/').substringBefore('?').ifBlank { entryUrl }
+    private fun fallbackProfileTitle(entryUrl: String): String = entryUrl.substringAfterLast('/').substringBefore('?').ifBlank { entryUrl }
 
     private fun sectionQuery(sectionId: String): String = when (sectionId) {
         "trending" -> "trending"
