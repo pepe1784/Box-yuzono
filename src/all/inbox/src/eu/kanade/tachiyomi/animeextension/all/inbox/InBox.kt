@@ -103,9 +103,9 @@ class InBox :
         set("Accept-Language", "en-US,en;q=0.9")
         set("X-YouTube-Client-Name", spec.id)
         set("X-YouTube-Client-Version", InnerTube.versionFor(spec))
-        // Goes with the poToken: the token belongs to that visitor and YouTube checks
-        // both at once on the web clients.
-        InnerTube.visitor().let { if (it != null) set("X-Goog-Visitor-Id", it) }
+        // Must repeat the visitor the player body announces: the token's on the web
+        // clients, the watch page's on VISIONOS, and none on IOS_PRODUCER/app clients.
+        innerTube.visitorFor(spec)?.let { set("X-Goog-Visitor-Id", it) }
         set("Origin", InnerTube.BASE_URL)
         set("Referer", "${InnerTube.BASE_URL}/")
         add("Cookie", CONSENT_COOKIE)
@@ -660,6 +660,7 @@ class InBox :
         private val PREF_CLIENT_ENTRIES = arrayOf(
             "Auto (VISIONOS first)",
             "VISIONOS",
+            "IOS_PRODUCER",
             "ANDROID",
             "IOS",
             "ANDROID_VR",
@@ -672,6 +673,7 @@ class InBox :
         private val PREF_CLIENT_VALUES = arrayOf(
             "auto",
             "VISIONOS",
+            "IOS_PRODUCER",
             "ANDROID",
             "IOS",
             "ANDROID_VR",

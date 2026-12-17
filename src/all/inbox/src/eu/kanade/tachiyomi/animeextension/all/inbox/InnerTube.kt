@@ -140,7 +140,7 @@ internal class InnerTube(
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         /** Bumped on every diagnostic change so the report says which build it came from. */
-        private const val DIAG_VERSION = "v14 · 14.38"
+        private const val DIAG_VERSION = "v14 14.39"
 
         /**
          * The visitor the player requests announce when no token has been minted yet.
@@ -160,19 +160,18 @@ internal class InnerTube(
         val WEB = ClientSpec(
             id = "1",
             name = "WEB",
-            version = "2.20250312.04.00",
+            version = "2.20261216.00.00",
             userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
         )
 
         /**
-         * The visionOS app. It is the only client measured to hand out the **whole**
-         * adaptive file: direct `googlevideo` links with no `n` parameter (nothing to
-         * descramble), no poToken, no `signatureTimestamp`, and range requests that
-         * answer 206 all the way to the last byte. The Android/iOS clients answer
-         * 403 after ~60 s of an adaptive stream, which is the freeze at the minute.
+         * The visionOS app. It hands out the **whole** adaptive file: direct `googlevideo`
+         * links with no `n` parameter (nothing to descramble), no poToken, no
+         * `signatureTimestamp`, and range requests that answer 206 all the way to the last
+         * byte. `id` is the InnerTube client number (101), not the Oculus one (28).
          */
         val VISIONOS = ClientSpec(
-            id = "28",
+            id = "101",
             name = "VISIONOS",
             version = "1.02",
             userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
@@ -180,15 +179,15 @@ internal class InnerTube(
                 put("deviceMake", "Apple")
                 put("deviceModel", "RealityDevice17,1")
                 put("osName", "visionOS")
-                put("osVersion", "26.0.0.23M")
+                put("osVersion", "26.5.23O471")
             },
         )
 
         val ANDROID = ClientSpec(
             id = "3",
             name = "ANDROID",
-            version = "20.10.38",
-            userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+            version = "21.26.364",
+            userAgent = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
             extra = buildJsonObject {
                 put("osName", "Android")
                 put("osVersion", "11")
@@ -199,11 +198,11 @@ internal class InnerTube(
         val ANDROID_VR = ClientSpec(
             id = "28",
             name = "ANDROID_VR",
-            version = "1.61.48",
-            userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Oculus Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)",
+            version = "1.65.10",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
             extra = buildJsonObject {
                 put("osName", "Android")
-                put("osVersion", "12")
+                put("osVersion", "12L")
                 put("androidSdkVersion", 32)
                 put("deviceMake", "Oculus")
                 put("deviceModel", "Quest 3")
@@ -213,8 +212,28 @@ internal class InnerTube(
         val IOS = ClientSpec(
             id = "5",
             name = "IOS",
-            version = "20.10.4",
-            userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            version = "21.26.4",
+            userAgent = "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            extra = buildJsonObject {
+                put("osName", "iPhone")
+                put("osVersion", "18.3.2.22D82")
+                put("deviceMake", "Apple")
+                put("deviceModel", "iPhone16,2")
+            },
+        )
+
+        /**
+         * The iOS producer client is the reliable fallback when `VISIONOS` is gated
+         * (LOGIN_REQUIRED / UNPLAYABLE): it still answers OK without a visitor or
+         * poToken and its adaptive formats carry direct URLs (H.264 + AAC, no `n`)
+         * that serve full range requests. The Android/iOS clients have become
+         * SABR-only, so they cannot provide direct links when VISIONOS refuses.
+         */
+        val IOS_PRODUCER = ClientSpec(
+            id = "92",
+            name = "IOS_PRODUCER",
+            version = "0.147.945",
+            userAgent = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
             extra = buildJsonObject {
                 put("osName", "iPhone")
                 put("osVersion", "18.3.2.22D82")
@@ -226,35 +245,36 @@ internal class InnerTube(
         val TVHTML5 = ClientSpec(
             id = "7",
             name = "TVHTML5",
-            version = "7.20250312.16.00",
-            userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.0-gold (unlike Gecko) v8/8.9.255.20-gold starboard/evergreen-amd64 JavaScript/1.0",
+            version = "7.20260707.07.00",
+            userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
         )
 
         val TV_EMBEDDED = ClientSpec(
             id = "85",
             name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
             version = "2.0",
-            userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.0-gold (unlike Gecko) v8/8.9.255.20-gold starboard/evergreen-amd64 JavaScript/1.0",
+            userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
             embedUrl = "https://www.youtube.com/",
         )
 
         val WEB_EMBEDDED = ClientSpec(
             id = "56",
             name = "WEB_EMBEDDED_PLAYER",
-            version = "1.20250312.01.00",
-            userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            version = "2.20260708.00.00",
+            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)",
             embedUrl = "https://www.youtube.com/",
         )
 
         val MWEB = ClientSpec(
             id = "2",
             name = "MWEB",
-            version = "2.20250312.04.00",
-            userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
+            version = "2.20260708.05.00",
+            userAgent = "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)",
         )
 
         val PLAYER_CLIENTS = listOf(
             VISIONOS,
+            IOS_PRODUCER,
             ANDROID,
             IOS,
             ANDROID_VR,
@@ -268,10 +288,12 @@ internal class InnerTube(
         /**
          * Order of clients to ask. `VISIONOS` always goes first: it is the one that
          * returns complete DASH links, so the rest are only a fallback for the odd
-         * video it refuses. The chosen preference keeps its place right behind it.
+         * video it refuses. The chosen preference keeps its place right behind it;
+         * `auto` puts `IOS_PRODUCER` there because it is the only fallback that works
+         * without a token now that Android/iOS serve SABR-only formats.
          */
         fun playerOrder(preferred: String): List<ClientSpec> {
-            val first = PLAYER_CLIENTS.firstOrNull { it.name == preferred && it !== VISIONOS } ?: ANDROID
+            val first = PLAYER_CLIENTS.firstOrNull { it.name == preferred && it !== VISIONOS } ?: IOS_PRODUCER
             return listOf(VISIONOS, first) + PLAYER_CLIENTS.filter { it !== VISIONOS && it !== first }
         }
 
@@ -370,7 +392,7 @@ internal class InnerTube(
         // The same itag exists in every client, so a couple of tries is enough. The
         // web clients are left out on purpose: their links and their SABR endpoint are
         // refused from here, and a fresh web link would replace a session that works.
-        val candidates = listOf(primary, VISIONOS, IOS, ANDROID)
+        val candidates = listOf(primary, VISIONOS, IOS_PRODUCER, IOS, ANDROID)
         for (spec in candidates.distinctBy { it.name }) {
             val source = runCatching { sourceFor(videoId, spec, itag, xTags) }.getOrNull()
             if (source != null) return source
@@ -1649,7 +1671,16 @@ internal class InnerTube(
      * for; the app ones just need a valid visitor, so the page's is used while there
      * is no token (it costs one plain request, not a WebView round trip).
      */
-    private fun visitorId(spec: ClientSpec): String? = visitor() ?: if (spec.web) null else pageVisitor()
+    private fun visitorId(spec: ClientSpec): String? = when {
+        spec.name == VISIONOS.name -> pageVisitor() ?: visitor()
+        spec.web -> visitor()
+        // IOS_PRODUCER and the app clients are refused when a web visitor is
+        // attached to them, so they travel without one.
+        else -> null
+    }
+
+    /** Visitor announced to [spec], so request headers repeat the same one as the body. */
+    fun visitorFor(spec: ClientSpec): String? = visitorId(spec)
 
     /**
      * Visitor the watch page hands out in its `ytcfg`.
@@ -1673,7 +1704,7 @@ internal class InnerTube(
                     .build()
                 client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) return@use null
-                    Regex("\"VISITOR_DATA\":\"([^\"]+)\"").find(response.body.string())
+                    Regex("\"(?:VISITOR_DATA|visitorData)\":\"([^\"]+)\"").find(response.body.string())
                         ?.groupValues?.get(1)
                 }
             }.getOrNull()
@@ -1732,7 +1763,7 @@ internal data class ClientSpec(
     val web: Boolean get() = name == "WEB" || name == "MWEB"
 
     /** Clients whose media links already serve the whole file (no SABR to rebuild). */
-    val direct: Boolean get() = name == "VISIONOS"
+    val direct: Boolean get() = name == "VISIONOS" || name == "IOS_PRODUCER"
 }
 
 private data class VideoRep(

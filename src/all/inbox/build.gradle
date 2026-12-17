@@ -1,7 +1,7 @@
 ext {
     extName = 'INbox'
     extClass = '.InBox'
-    extVersionCode = 38
+    extVersionCode = 39
 }
 
 apply plugin: "kei.plugins.extension.legacy"
