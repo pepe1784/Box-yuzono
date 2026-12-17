@@ -714,7 +714,8 @@ internal object StreamRelay {
      * `VISIONOS` links serve the whole file by themselves (no `n`, no poToken), so the
      * relay does not mint a token for them: it would only cost a WebView round trip.
      */
-    private fun needsToken(entry: Entry): Boolean = entry.clientName != "VISIONOS"
+    private fun needsToken(entry: Entry): Boolean =
+        entry.clientName != "VISIONOS" && entry.clientName != "IOS_PRODUCER"
 
     private fun refresh(entry: Entry) {
         // One lock per stream: video and audio must not wait for each other, that
