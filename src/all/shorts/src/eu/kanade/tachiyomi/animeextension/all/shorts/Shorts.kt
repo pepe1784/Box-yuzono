@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.animesource.CarouselAnimeSource
 import eu.kanade.tachiyomi.animesource.CarouselConfig
 import eu.kanade.tachiyomi.animesource.CarouselExtensionAction
 import eu.kanade.tachiyomi.animesource.CarouselFeedItem
+import eu.kanade.tachiyomi.animesource.CarouselFollowedProfile
 import eu.kanade.tachiyomi.animesource.CarouselPage
 import eu.kanade.tachiyomi.animesource.CarouselRailAction
 import eu.kanade.tachiyomi.animesource.CarouselSection
@@ -23,6 +24,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -115,10 +117,64 @@ class Shorts :
             val channelId = resolveChannelId(channel) ?: return CarouselPage(emptyList(), false)
             return loadChannelCarouselPage(channelId, pageNo)
         }
+        if (sectionId == "following") return loadFollowingCarouselPage(pageNo)
         val section = sectionId ?: "shorts"
         val query = sectionQuery(section)
         val feedKey = "shorts|$section|${InnerTube.PARAMS_SHORTS}|$query"
+        if (pageNo == 1 && section == "shorts") {
+            return coroutineScope {
+                val base = async { loadCarouselPage(feedKey, pageNo, query, InnerTube.PARAMS_SHORTS) }
+                val followed = async { loadFollowedFeedItems(pageNo, FOLLOWED_FEED_PROFILES) }
+                val loaded = base.await()
+                val extra = followed.await()
+                if (extra.isEmpty()) {
+                    loaded
+                } else {
+                    loaded.copy(items = (extra + loaded.items).distinctBy { it.feedItemId })
+                }
+            }
+        }
         return loadCarouselPage(feedKey, pageNo, query, InnerTube.PARAMS_SHORTS)
+    }
+
+    private suspend fun loadFollowedFeedItems(page: Int, limitProfiles: Int): List<CarouselFeedItem> = coroutineScope {
+        val profiles = getCarouselFollowedProfiles().take(limitProfiles)
+        if (profiles.isEmpty()) return@coroutineScope emptyList()
+        profiles.map { profile ->
+            async {
+                runCatching {
+                    val channelId = resolveChannelId(profile.entryUrl) ?: return@runCatching emptyList()
+                    withTimeoutOrNull(FOLLOWED_FEED_TIMEOUT_MS) {
+                        loadChannelCarouselPage(channelId, page).items
+                    }.orEmpty()
+                }.getOrElse { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    emptyList()
+                }
+            }
+        }.awaitAll().flatten().distinctBy { it.feedItemId }
+    }
+
+    private suspend fun loadFollowingCarouselPage(page: Int): CarouselPage = coroutineScope {
+        val profiles = getCarouselFollowedProfiles().take(MAX_FOLLOWING_FEED_PROFILES)
+        if (profiles.isEmpty()) return@coroutineScope CarouselPage(emptyList(), false)
+        val pages = profiles.map { profile ->
+            async {
+                runCatching {
+                    val channelId = resolveChannelId(profile.entryUrl) ?: return@runCatching null
+                    withTimeoutOrNull(FOLLOWED_FEED_TIMEOUT_MS) {
+                        loadChannelCarouselPage(channelId, page)
+                    }
+                }.getOrElse { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    null
+                }
+            }
+        }.awaitAll().filterNotNull()
+        CarouselPage(
+            items = pages.flatMap { it.items }.distinctBy { it.feedItemId },
+            hasNextPage = pages.any { it.hasNextPage },
+        )
     }
 
     override suspend fun searchCarousel(
@@ -161,12 +217,67 @@ class Shorts :
         action: CarouselExtensionAction,
     ): Boolean = when (action) {
         CarouselExtensionAction.Follow -> {
-            val key = "follow:${item.entryUrl}"
-            val followed = !preferences.getBoolean(key, false)
-            preferences.edit().putBoolean(key, followed).apply()
+            val profile = CarouselFollowedProfile(
+                entryUrl = item.entryUrl,
+                title = item.entryTitle.ifBlank { item.title },
+                avatarUrl = item.coverUrl,
+                description = item.description,
+            )
+            val followed = !preferences.getBoolean(followKey(item.entryUrl), false)
+            withContext(Dispatchers.IO) { saveFollowState(profile, followed) }
             followed
         }
     }
+
+    override suspend fun setCarouselFollow(
+        profile: CarouselFollowedProfile,
+        following: Boolean,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (profile.entryUrl.isBlank()) return@withContext false
+        saveFollowState(profile, following)
+        following
+    }
+
+    override suspend fun getCarouselFollowedProfiles(): List<CarouselFollowedProfile> = withContext(Dispatchers.IO) {
+        val all = preferences.all
+        all.keys
+            .asSequence()
+            .filter { key -> key.startsWith(FOLLOW_KEY_PREFIX) && all[key] == true }
+            .map { key ->
+                val entryUrl = key.removePrefix(FOLLOW_KEY_PREFIX)
+                CarouselFollowedProfile(
+                    entryUrl = entryUrl,
+                    title = (all["follow_title:$entryUrl"] as? String)?.takeIf { it.isNotBlank() }
+                        ?: fallbackProfileTitle(entryUrl),
+                    avatarUrl = (all["follow_avatar:$entryUrl"] as? String)?.takeIf { it.isNotBlank() },
+                    description = (all["follow_desc:$entryUrl"] as? String)?.takeIf { it.isNotBlank() },
+                )
+            }
+            .sortedWith(compareBy({ it.title.lowercase(Locale.ROOT) }, { it.entryUrl }))
+            .toList()
+    }
+
+    private fun followKey(entryUrl: String): String = "$FOLLOW_KEY_PREFIX$entryUrl"
+
+    private fun saveFollowState(profile: CarouselFollowedProfile, following: Boolean) {
+        val entryUrl = profile.entryUrl
+        val editor = preferences.edit().putBoolean(followKey(entryUrl), following)
+        if (following) {
+            editor.putString("follow_title:$entryUrl", profile.title)
+            editor.putString("follow_avatar:$entryUrl", profile.avatarUrl.orEmpty())
+            editor.putString("follow_desc:$entryUrl", profile.description.orEmpty())
+            editor.putLong("follow_time:$entryUrl", System.currentTimeMillis())
+        } else {
+            editor.remove("follow_title:$entryUrl")
+            editor.remove("follow_avatar:$entryUrl")
+            editor.remove("follow_desc:$entryUrl")
+            editor.remove("follow_time:$entryUrl")
+        }
+        editor.apply()
+    }
+
+    private fun fallbackProfileTitle(entryUrl: String): String =
+        entryUrl.substringAfterLast('/').substringBefore('?').ifBlank { entryUrl }
 
     private fun sectionQuery(sectionId: String): String = when (sectionId) {
         "trending" -> "trending"
@@ -593,6 +704,10 @@ class Shorts :
         private const val CHANNEL_HYDRATION_PARALLELISM = 4
         private const val MAX_CHANNEL_REBUILD_PAGES = 8
         private const val MAX_CHANNEL_EPISODE_PAGES = 4
+        private const val FOLLOW_KEY_PREFIX = "follow:"
+        private const val FOLLOWED_FEED_PROFILES = 3
+        private const val MAX_FOLLOWING_FEED_PROFILES = 12
+        private const val FOLLOWED_FEED_TIMEOUT_MS = 3500L
 
         private const val PREFERRED_CLIENT = "auto"
         private const val PREFERRED_QUALITY = "1080"

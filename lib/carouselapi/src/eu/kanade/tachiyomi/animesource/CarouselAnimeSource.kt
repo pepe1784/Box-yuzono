@@ -44,7 +44,37 @@ interface CarouselAnimeSource : AnimeCatalogueSource {
         item: CarouselFeedItem,
         action: CarouselExtensionAction,
     ): Boolean = false
+
+    /** Profiles the user follows from the carousel rail, including their display metadata. */
+    suspend fun getCarouselFollowedProfiles(): List<CarouselFollowedProfile> = emptyList()
+
+    /**
+     * Follows or unfollows [profile] and returns the resulting state. Sources that only implement
+     * [onCarouselAction] keep working through the default implementation.
+     */
+    suspend fun setCarouselFollow(
+        profile: CarouselFollowedProfile,
+        following: Boolean,
+    ): Boolean = onCarouselAction(
+        CarouselFeedItem(
+            feedItemId = "follow:${profile.entryUrl}",
+            entryUrl = profile.entryUrl,
+            episodeUrl = profile.entryUrl,
+            title = profile.title,
+            entryTitle = profile.title,
+            coverUrl = profile.avatarUrl,
+            description = profile.description,
+        ),
+        CarouselExtensionAction.Follow,
+    )
 }
+
+data class CarouselFollowedProfile(
+    val entryUrl: String,
+    val title: String,
+    val avatarUrl: String? = null,
+    val description: String? = null,
+)
 
 data class CarouselConfig(
     val actions: List<CarouselRailAction> = CarouselRailAction.defaultActions,

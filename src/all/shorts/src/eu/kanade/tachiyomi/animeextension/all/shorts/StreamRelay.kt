@@ -131,6 +131,8 @@ internal object StreamRelay {
         @Volatile var protection: Int = 0,
         /** Last SABR failure in plain words, to see it in the diagnostic screen. */
         @Volatile var sabrError: String? = null,
+        /** True for a text track fetched once over OkHttp (certificates trusted) and served locally. */
+        val subtitle: Boolean = false,
     ) {
         /** Last time the player asked for this stream, used to evict only idle entries. */
         @Volatile var lastUsed: Long = System.currentTimeMillis()
@@ -236,6 +238,32 @@ internal object StreamRelay {
         return "http://127.0.0.1:$listenPort/s/$token"
     }
 
+    /**
+     * Registers a subtitle URL so the player and FFmpeg read it from the local relay. FFmpeg's
+     * OpenSSL has no Android trust store and rejects YouTube's timedtext certificate; OkHttp does
+     * trust it, so the subtitle bytes are fetched here and cached for the local request.
+     */
+    fun registerSubtitle(url: String): String {
+        if (url.isBlank() || url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:")) return url
+        val listenPort = ensureStarted()
+        if (listenPort == 0) return url
+        trimEntries()
+        val token = "sub-${sequence.incrementAndGet()}"
+        entries[token] = Entry(
+            videoId = "",
+            itag = "sub",
+            xTags = "",
+            clientName = "subtitle",
+            contentType = "text/vtt; charset=utf-8",
+            length = 0,
+            url = url,
+            lastRefresh = System.currentTimeMillis(),
+            sabr = null,
+            subtitle = true,
+        )
+        return "http://127.0.0.1:$listenPort/s/$token"
+    }
+
     /** True when [url] points at this relay. */
     fun isRelay(url: String): Boolean = url.startsWith("http://127.0.0.1:")
 
@@ -282,6 +310,10 @@ internal object StreamRelay {
                 respondError(output, 204, "")
                 return
             }
+            if (entry.subtitle) {
+                serveSubtitle(entry, output, method == "HEAD")
+                return
+            }
             val range = lines.drop(1)
                 .firstOrNull { it.startsWith("Range:", ignoreCase = true) }
                 ?.substringAfter("=", "")
@@ -315,6 +347,50 @@ internal object StreamRelay {
                 return
             }
             relay(entry, start, end, output)
+        }
+    }
+
+    private fun serveSubtitle(entry: Entry, output: BufferedOutputStream, headOnly: Boolean) {
+        val data = subtitleBytes(entry)
+        if (data == null) {
+            respondError(output, 502, "subtitle fetch failed")
+            return
+        }
+        val header = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: ${entry.contentType}\r\n")
+            append("Content-Length: ${data.size}\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        output.write(header.toByteArray())
+        output.flush()
+        if (headOnly) return
+        output.write(data)
+        output.flush()
+    }
+
+    private fun subtitleBytes(entry: Entry): ByteArray? {
+        entry.bytes?.let { return it }
+        return try {
+            val request = Request.Builder()
+                .url(entry.url)
+                .header("User-Agent", InnerTube.PLAYBACK_UA)
+                .header("Accept", "*/*")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .get()
+                .build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "subtitle HTTP ${response.code}")
+                    return null
+                }
+                val data = response.body.bytes()
+                entry.bytes = data
+                data
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "subtitle fetch failed: ${e.message}")
+            null
         }
     }
 

@@ -1582,7 +1582,9 @@ internal class InnerTube(
             "all", "auto", "" -> tracks
             else -> tracks.filter { it.code.startsWith(preferredSubtitleLang) }.ifEmpty { tracks }
         }
-        return chosen.distinctBy { "${it.code}|${it.auto}" }.map { Track(it.url, it.name) }
+        return chosen.distinctBy { "${it.code}|${it.auto}" }.map {
+            Track(StreamRelay.registerSubtitle(it.url), it.name)
+        }
     }
 
     private fun passesQuality(height: Int, preferredQuality: String): Boolean {
