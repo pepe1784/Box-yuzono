@@ -306,9 +306,6 @@ internal class InnerTube(
             return listOf(VISIONOS, first) + PLAYER_CLIENTS.filter { it !== VISIONOS && it !== first }
         }
 
-        /** Visitor announced to [spec], exposed so the request header repeats the same one. */
-        fun visitorFor(spec: ClientSpec): String? = visitorId(spec)
-
         /**
          * Version to declare for a client. The web ones announce the version of the page
          * that minted the token: with a stale one YouTube answers "the page needs to be
@@ -1740,6 +1737,9 @@ internal class InnerTube(
         // attached to them, so they travel without one.
         else -> null
     }
+
+    /** Visitor announced to [spec], so request headers repeat the same one as the body. */
+    fun visitorFor(spec: ClientSpec): String? = visitorId(spec)
 
     /**
      * Visitor the watch page hands out in its `ytcfg`.

@@ -90,7 +90,7 @@ class Shorts :
         set("Accept-Language", "en-US,en;q=0.9")
         set("X-YouTube-Client-Name", spec.id)
         set("X-YouTube-Client-Version", InnerTube.versionFor(spec))
-        InnerTube.visitorFor(spec)?.let { set("X-Goog-Visitor-Id", it) }
+        innerTube.visitorFor(spec)?.let { set("X-Goog-Visitor-Id", it) }
         set("Origin", InnerTube.BASE_URL)
         set("Referer", "${InnerTube.BASE_URL}/")
         add("Cookie", CONSENT_COOKIE)
