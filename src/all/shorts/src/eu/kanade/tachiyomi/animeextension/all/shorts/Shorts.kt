@@ -130,7 +130,7 @@ class Shorts :
                 if (extra.isEmpty()) {
                     loaded
                 } else {
-                    loaded.copy(items = (extra + loaded.items).distinctBy { it.feedItemId })
+                    loaded.copy(items = weaveFollowedSuggestions(loaded.items, extra))
                 }
             }
         }
@@ -145,14 +145,37 @@ class Shorts :
                 runCatching {
                     val channelId = resolveChannelId(profile.entryUrl) ?: return@runCatching emptyList()
                     withTimeoutOrNull(FOLLOWED_FEED_TIMEOUT_MS) {
-                        loadChannelCarouselPage(channelId, page).items
+                        loadChannelCarouselPage(channelId, page).items.take(FOLLOWED_ITEMS_PER_PROFILE)
                     }.orEmpty()
                 }.getOrElse { e ->
                     if (e is kotlinx.coroutines.CancellationException) throw e
                     emptyList()
                 }
             }
-        }.awaitAll().flatten().distinctBy { it.feedItemId }
+        }.awaitAll().flatten().distinctBy { it.feedItemId }.take(MAX_FOLLOWED_SUGGESTIONS)
+    }
+
+    /**
+     * Mixes a few followed-channel videos into the normal recommendations instead of putting a
+     * whole channel at the top: one suggestion after every [FOLLOWED_SUGGESTION_SPACING] items.
+     */
+    private fun weaveFollowedSuggestions(
+        base: List<CarouselFeedItem>,
+        suggestions: List<CarouselFeedItem>,
+    ): List<CarouselFeedItem> {
+        if (suggestions.isEmpty()) return base
+        val baseIds = base.mapTo(mutableSetOf()) { it.feedItemId }
+        val pending = suggestions.filterNot { it.feedItemId in baseIds }.toMutableList()
+        if (pending.isEmpty()) return base
+        val result = ArrayList<CarouselFeedItem>(base.size + pending.size)
+        base.forEachIndexed { index, item ->
+            result += item
+            if ((index + 1) % FOLLOWED_SUGGESTION_SPACING == 0 && pending.isNotEmpty()) {
+                result += pending.removeAt(0)
+            }
+        }
+        if (pending.isNotEmpty()) result += pending
+        return result
     }
 
     private suspend fun loadFollowingCarouselPage(page: Int): CarouselPage = coroutineScope {
@@ -707,6 +730,9 @@ class Shorts :
         private const val FOLLOWED_FEED_PROFILES = 3
         private const val MAX_FOLLOWING_FEED_PROFILES = 12
         private const val FOLLOWED_FEED_TIMEOUT_MS = 3500L
+        private const val FOLLOWED_ITEMS_PER_PROFILE = 1
+        private const val MAX_FOLLOWED_SUGGESTIONS = 3
+        private const val FOLLOWED_SUGGESTION_SPACING = 5
 
         private const val PREFERRED_CLIENT = "auto"
         private const val PREFERRED_QUALITY = "1080"
