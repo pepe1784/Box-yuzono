@@ -71,7 +71,12 @@ internal object StreamRelay {
     /** A player that keeps the connection idle for longer than this is gone. */
     private const val CLIENT_TIMEOUT_MS = 60_000
 
-    private const val MAX_ENTRIES = 64
+    /**
+     * Plenty of room for the tracks of every episode cached during a long session.
+     * Entries used to be wiped when only 64 had been registered, which broke the audio and video
+     * links already handed to the player (prefetch resolves 20+ streams per episode).
+     */
+    private const val MAX_ENTRIES = 4096
 
     /** `copyRange` returns this instead of a position when the player closed the stream. */
     private const val GONE = Long.MIN_VALUE
@@ -126,7 +131,26 @@ internal object StreamRelay {
         @Volatile var protection: Int = 0,
         /** Last SABR failure in plain words, to see it in the diagnostic screen. */
         @Volatile var sabrError: String? = null,
-    )
+        /** True for a text track fetched once over OkHttp (certificates trusted) and served locally. */
+        val subtitle: Boolean = false,
+    ) {
+        /** Last time the player asked for this stream, used to evict only idle entries. */
+        @Volatile var lastUsed: Long = System.currentTimeMillis()
+    }
+
+    /**
+     * Drops only the least recently used entries when the table is full. Never clears every
+     * entry: other items may still be playing or prefetched with those URLs.
+     */
+    @Synchronized
+    private fun trimEntries() {
+        if (entries.size < MAX_ENTRIES) return
+        val overflow = entries.size - MAX_ENTRIES + 1
+        entries.entries
+            .sortedBy { it.value.lastUsed }
+            .take(overflow)
+            .forEach { entries.remove(it.key) }
+    }
 
     /**
      * Starts the server (once) and returns its port, or 0 when it could not listen.
@@ -172,7 +196,7 @@ internal object StreamRelay {
     ): String {
         val listenPort = ensureStarted()
         if (listenPort == 0) return url
-        if (entries.size >= MAX_ENTRIES) entries.clear()
+        trimEntries()
         val token = "${sequence.incrementAndGet()}-$itag-${clientName.hashCode().toUInt().toString(16)}"
         entries[token] = Entry(
             videoId = videoId,
@@ -197,7 +221,7 @@ internal object StreamRelay {
     fun registerStatic(contentType: String, bytes: ByteArray): String? {
         val listenPort = ensureStarted()
         if (listenPort == 0) return null
-        if (entries.size >= MAX_ENTRIES) entries.clear()
+        trimEntries()
         val token = "static-${sequence.incrementAndGet()}"
         entries[token] = Entry(
             videoId = "",
@@ -210,6 +234,32 @@ internal object StreamRelay {
             lastRefresh = 0,
             sabr = null,
             bytes = bytes,
+        )
+        return "http://127.0.0.1:$listenPort/s/$token"
+    }
+
+    /**
+     * Registers a subtitle URL so the player and FFmpeg read it from the local relay. FFmpeg's
+     * OpenSSL has no Android trust store and rejects YouTube's timedtext certificate; OkHttp does
+     * trust it, so the subtitle bytes are fetched here and cached for the local request.
+     */
+    fun registerSubtitle(url: String): String {
+        if (url.isBlank() || url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:")) return url
+        val listenPort = ensureStarted()
+        if (listenPort == 0) return url
+        trimEntries()
+        val token = "sub-${sequence.incrementAndGet()}"
+        entries[token] = Entry(
+            videoId = "",
+            itag = "sub",
+            xTags = "",
+            clientName = "subtitle",
+            contentType = "text/vtt; charset=utf-8",
+            length = 0,
+            url = url,
+            lastRefresh = System.currentTimeMillis(),
+            sabr = null,
+            subtitle = true,
         )
         return "http://127.0.0.1:$listenPort/s/$token"
     }
@@ -255,8 +305,13 @@ internal object StreamRelay {
                 respondError(output, 404, "not found")
                 return
             }
+            entry.lastUsed = System.currentTimeMillis()
             if (method == "OPTIONS") {
                 respondError(output, 204, "")
+                return
+            }
+            if (entry.subtitle) {
+                serveSubtitle(entry, output, method == "HEAD")
                 return
             }
             val range = lines.drop(1)
@@ -292,6 +347,50 @@ internal object StreamRelay {
                 return
             }
             relay(entry, start, end, output)
+        }
+    }
+
+    private fun serveSubtitle(entry: Entry, output: BufferedOutputStream, headOnly: Boolean) {
+        val data = subtitleBytes(entry)
+        if (data == null) {
+            respondError(output, 502, "subtitle fetch failed")
+            return
+        }
+        val header = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: ${entry.contentType}\r\n")
+            append("Content-Length: ${data.size}\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        output.write(header.toByteArray())
+        output.flush()
+        if (headOnly) return
+        output.write(data)
+        output.flush()
+    }
+
+    private fun subtitleBytes(entry: Entry): ByteArray? {
+        entry.bytes?.let { return it }
+        return try {
+            val request = Request.Builder()
+                .url(entry.url)
+                .header("User-Agent", InnerTube.PLAYBACK_UA)
+                .header("Accept", "*/*")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .get()
+                .build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "subtitle HTTP ${response.code}")
+                    return null
+                }
+                val data = response.body.bytes()
+                entry.bytes = data
+                data
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "subtitle fetch failed: ${e.message}")
+            null
         }
     }
 
@@ -638,6 +737,7 @@ internal object StreamRelay {
                 Log.w(TAG, "no fresh link for itag ${entry.itag} (${entry.xTags})")
             }
             entry.lastRefresh = System.currentTimeMillis()
+            entry.lastUsed = entry.lastRefresh
         }
     }
 
