@@ -1733,8 +1733,13 @@ internal class InnerTube(
      * for; the app ones just need a valid visitor, so the page's is used while there
      * is no token (it costs one plain request, not a WebView round trip).
      */
-    private fun visitorId(spec: ClientSpec): String? =
-        if (spec.web) visitor() else pageVisitor() ?: visitor()
+    private fun visitorId(spec: ClientSpec): String? = when {
+        spec.name == VISIONOS.name -> pageVisitor() ?: visitor()
+        spec.web -> visitor()
+        // IOS_PRODUCER and the app clients are refused when a web visitor is
+        // attached to them, so they travel without one.
+        else -> null
+    }
 
     /**
      * Visitor the watch page hands out in its `ytcfg`.
