@@ -71,7 +71,12 @@ internal object StreamRelay {
     /** A player that keeps the connection idle for longer than this is gone. */
     private const val CLIENT_TIMEOUT_MS = 60_000
 
-    private const val MAX_ENTRIES = 64
+    /**
+     * Plenty of room for the tracks of every episode cached during a long carousel session.
+     * Entries used to be wiped when only 64 had been registered, which broke the audio and video
+     * links already handed to the player (prefetch resolves 20+ streams per episode).
+     */
+    private const val MAX_ENTRIES = 4096
 
     /** `copyRange` returns this instead of a position when the player closed the stream. */
     private const val GONE = Long.MIN_VALUE
@@ -126,7 +131,24 @@ internal object StreamRelay {
         @Volatile var protection: Int = 0,
         /** Last SABR failure in plain words, to see it in the diagnostic screen. */
         @Volatile var sabrError: String? = null,
-    )
+    ) {
+        /** Last time the player asked for this stream, used to evict only idle entries. */
+        @Volatile var lastUsed: Long = System.currentTimeMillis()
+    }
+
+    /**
+     * Drops only the least recently used entries when the table is full. Never clears every
+     * entry: other carousel items may still be playing or prefetched with those URLs.
+     */
+    @Synchronized
+    private fun trimEntries() {
+        if (entries.size < MAX_ENTRIES) return
+        val overflow = entries.size - MAX_ENTRIES + 1
+        entries.entries
+            .sortedBy { it.value.lastUsed }
+            .take(overflow)
+            .forEach { entries.remove(it.key) }
+    }
 
     /**
      * Starts the server (once) and returns its port, or 0 when it could not listen.
@@ -172,7 +194,7 @@ internal object StreamRelay {
     ): String {
         val listenPort = ensureStarted()
         if (listenPort == 0) return url
-        if (entries.size >= MAX_ENTRIES) entries.clear()
+        trimEntries()
         val token = "${sequence.incrementAndGet()}-$itag-${clientName.hashCode().toUInt().toString(16)}"
         entries[token] = Entry(
             videoId = videoId,
@@ -197,7 +219,7 @@ internal object StreamRelay {
     fun registerStatic(contentType: String, bytes: ByteArray): String? {
         val listenPort = ensureStarted()
         if (listenPort == 0) return null
-        if (entries.size >= MAX_ENTRIES) entries.clear()
+        trimEntries()
         val token = "static-${sequence.incrementAndGet()}"
         entries[token] = Entry(
             videoId = "",
@@ -255,6 +277,7 @@ internal object StreamRelay {
                 respondError(output, 404, "not found")
                 return
             }
+            entry.lastUsed = System.currentTimeMillis()
             if (method == "OPTIONS") {
                 respondError(output, 204, "")
                 return
@@ -636,6 +659,7 @@ internal object StreamRelay {
                 Log.w(TAG, "no fresh link for itag ${entry.itag} (${entry.xTags})")
             }
             entry.lastRefresh = System.currentTimeMillis()
+            entry.lastUsed = entry.lastRefresh
         }
     }
 
