@@ -38,6 +38,7 @@ loadIndividualExtension("all", "box")
 loadIndividualExtension("all", "inbox")
 loadIndividualExtension("all", "onbox")
 loadIndividualExtension("all", "shorts")
+loadIndividualExtension("all", "twbox")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================

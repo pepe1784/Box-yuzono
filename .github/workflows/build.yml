@@ -36,6 +36,7 @@ jobs:
           cp -r patch/src/all/inbox source/src/all/inbox
           cp -r patch/src/all/onbox source/src/all/onbox
           cp -r patch/src/all/shorts source/src/all/shorts
+          cp -r patch/src/all/twbox source/src/all/twbox
           mkdir -p source/lib
           cp -r patch/lib/* source/lib/
           cp patch/settings.gradle.kts source/settings.gradle.kts
@@ -57,7 +58,7 @@ jobs:
         working-directory: source
 
       - name: Build extensions
-        run: ./gradlew :src:all:box:assembleRelease :src:all:inbox:assembleRelease :src:all:onbox:assembleRelease :src:all:shorts:assembleRelease --stacktrace
+        run: ./gradlew :src:all:box:assembleRelease :src:all:inbox:assembleRelease :src:all:onbox:assembleRelease :src:all:shorts:assembleRelease :src:all:twbox:assembleRelease --stacktrace
         working-directory: source
 
       - name: Prepare repo artifacts
@@ -70,6 +71,7 @@ jobs:
               ("inbox", "Aniyomi: INbox", "eu.kanade.tachiyomi.animeextension.all.inbox", "4883267520314558307", "INbox"),
               ("onbox", "Aniyomi: ONbox", "eu.kanade.tachiyomi.animeextension.all.onbox", "4491778213406318901", "ONbox"),
               ("shorts", "Aniyomi: Shorts", "eu.kanade.tachiyomi.animeextension.all.shorts", "7382549106384725194", "Shorts"),
+              ("twbox", "Aniyomi: TWbox", "eu.kanade.tachiyomi.animeextension.all.twbox", "3371226858326243875", "TWbox"),
           ]
 
           os.makedirs("patch/repo/apk", exist_ok=True)
