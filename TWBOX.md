@@ -1,7 +1,7 @@
 # TWbox — extensión de X/Twitter para ExtYomi (Aniyomi)
 
 Módulo: `src/all/twbox` · paquete `eu.kanade.tachiyomi.animeextension.all.twbox` · clase `.TwBox`
-· `extVersionCode = 1` · id de fuente `3371226858326243875` · `lang = all`.
+· `extVersionCode = 2` · id de fuente `3371226858326243875` · `lang = all`.
 
 Es una extensión **normal de vídeo** (`AnimeHttpSource` + `ConfigurableAnimeSource`), no una
 `CarouselAnimeSource`: se ve en Fuentes, Populares/Recientes, búsqueda, ficha, episodios, mpv y
