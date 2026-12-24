@@ -183,7 +183,9 @@ class TwBox :
                 want = want,
                 minReady = if (feed.adult) want else minOf(want, CATALOG_TOPIC_MIN_READY),
                 maxPumps = CATALOG_TOPIC_PUMPS,
-            ) { status -> isCatalogCandidate(status, includeGifs, hideSensitive) }
+            ) { status ->
+                isCatalogCandidate(status, includeGifs, hideSensitive) && relevantToFeed(feed, status)
+            }
             if (statuses.isNotEmpty()) {
                 usedTopics += topic
                 statuses.forEach { status ->
@@ -197,13 +199,16 @@ class TwBox :
         if (collected.isEmpty()) {
             for (attempt in 0 until CATALOG_FALLBACK_TRIES) {
                 val fallback = fallbackTopic(mode, page, attempt)
+                val fbFeed = topicFeed(fallback)
                 val statuses = takeFreshStatuses(
-                    feed = topicFeed(fallback),
+                    feed = fbFeed,
                     deliveryKey = "cat_$mode",
                     want = X_FEED_PAGE_LIMIT,
                     minReady = CATALOG_TOPIC_MIN_READY,
                     maxPumps = CATALOG_TOPIC_PUMPS + 2,
-                ) { status -> isCatalogCandidate(status, includeGifs, hideSensitive) }
+                ) { status ->
+                    isCatalogCandidate(status, includeGifs, hideSensitive) && relevantToFeed(fbFeed, status)
+                }
                 if (statuses.isNotEmpty()) {
                     fallbackUsed = true
                     usedTopics += "respaldo:$fallback"
@@ -407,7 +412,8 @@ class TwBox :
                 feed.delivered.getOrPut(filterKey) { HashSet() }
             }
             fun available(): List<FxStatus> {
-                val filtered = applySearchFilters(feed.statuses, state).filter { it.id !in delivered }
+                val filtered = applySearchFilters(feed.statuses, state)
+                    .filter { it.id !in delivered && relevantToFeed(feed, it) }
                 return if (state.sort == SORT_LATEST) {
                     filtered.sortedByDescending { it.created_timestamp ?: 0L }
                 } else {
@@ -455,7 +461,7 @@ class TwBox :
         .map { it.trim().removePrefix("#") }
         .filter { it.length >= 2 && !it.contains(':') && !it.startsWith("-") }
         .map(::normalizeSearch)
-        .filter { it.isNotEmpty() }
+        .filter { it.isNotEmpty() && it !in QUERY_STOPWORDS }
         .distinct()
 
     /**
@@ -1212,7 +1218,7 @@ class TwBox :
         var added = 0
         for (status in results) {
             if (status.id.isBlank() || status.playableVideos.isEmpty()) continue
-            if (feed.adult && !isAdultMediaStatus(status)) continue
+            if (feed.adult && !relevantToFeed(feed, status)) continue
             if (feed.statusIds.add(status.id)) {
                 feed.statuses.add(status)
                 rememberStatus(status)
@@ -1220,6 +1226,71 @@ class TwBox :
             }
         }
         return added
+    }
+
+    /**
+     * Keeps search/catalogue results on topic:
+     * - Adult feeds require a genuine adult post (sensitive flag or explicit text markers) and,
+     *   when the query has specific terms (hentai, onlyfans, milf, anal...), a matching term in the
+     *   post/author (generic terms like porno/sexo/xxx accept any genuine adult post).
+     * - Normal feeds require every meaningful query token (accents/case/plural normalised) in the
+     *   post text or author name/handle, so Bing/Yahoo loose matches do not leak into results.
+     */
+    private fun relevantToFeed(feed: QueryFeed, status: FxStatus): Boolean = if (feed.adult) {
+        isAdultMediaStatus(status) && matchesAdultQuery(feed.term, status)
+    } else {
+        matchesPlainQuery(feed.term, status)
+    }
+
+    private fun matchesPlainQuery(term: String, status: FxStatus): Boolean {
+        val tokens = plainQueryTokens(term)
+        if (tokens.isEmpty()) return true
+        val haystack = buildStatusHaystack(status)
+        return tokens.all { token -> tokenVariants(token).any { haystack.contains(it) } }
+    }
+
+    private fun plainQueryTokens(term: String): List<String> = term.split(WHITESPACE_REGEX)
+        .map { it.trim().removePrefix("#") }
+        .filter { it.length >= 2 && !it.contains(':') && !it.startsWith("-") }
+        .map(::normalizeSearch)
+        .filter { it.isNotEmpty() && it !in QUERY_STOPWORDS }
+        .distinct()
+
+    private fun matchesAdultQuery(term: String, status: FxStatus): Boolean {
+        val rawTokens = normalizeSearch(term)
+            .split(ADULT_TOKEN_SPLIT_REGEX)
+            .filter { it.isNotEmpty() }
+        val specific = rawTokens.filterNot { it in ADULT_GENERIC_TOKENS }
+        if (specific.isEmpty()) return true
+        val haystack = buildStatusHaystack(status)
+        if (haystack.isBlank()) return false
+        val tokens = haystack.split(ADULT_TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }.toSet()
+        return specific.all { token -> adultTokenMatches(token, haystack, tokens) }
+    }
+
+    private fun buildStatusHaystack(status: FxStatus): String = normalizeSearch(
+        buildString {
+            append(status.text)
+            append(' ')
+            append(status.author?.name.orEmpty())
+            append(' ')
+            append(status.author?.screen_name.orEmpty())
+        },
+    )
+
+    private fun adultTokenMatches(token: String, haystack: String, haystackTokens: Set<String>): Boolean {
+        val alternatives = ADULT_QUERY_SYNONYMS[token] ?: listOf(token)
+        return alternatives.any { alt ->
+            if (alt.contains(' ')) {
+                haystack.contains(alt)
+            } else {
+                tokenVariants(alt).any { variant ->
+                    haystackTokens.any { candidate ->
+                        candidate == variant || (variant.length >= 5 && candidate.startsWith(variant))
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -2078,6 +2149,52 @@ class TwBox :
             "masturbacion", "squirt", "milf", "lesbiana", "lesbianas", "escort", "escorts",
             "cachonda", "cachondas", "ninfomana", "puta", "putas", "zorra", "zorras", "xvideos",
             "xnxx", "brazzers",
+        )
+        private val QUERY_STOPWORDS = setOf(
+            "de", "del", "la", "el", "los", "las", "y", "o", "u", "a", "al", "en", "con", "para",
+            "por", "que", "un", "una", "unos", "unas", "se", "su", "sus", "lo", "le", "les", "es",
+            "son", "como", "the", "of", "and", "or", "to", "in", "on", "for", "with", "an", "is", "are",
+        )
+        private val ADULT_GENERIC_TOKENS = setOf(
+            "porno", "porn", "xxx", "sexo", "sexual", "sex", "erotico", "erotica", "erotic", "nsfw",
+            "adulto", "adultos", "adult", "pornografia", "+18", "18+", "desnuda", "desnudas", "desnudo",
+            "desnudos", "video", "videos", "foto", "fotos", "contenido", "contenidos", "mujer", "mujeres",
+            "chica", "chicas", "girl", "girls", "puta", "putas", "zorra", "zorras", "cachonda",
+            "cachondas", "caliente", "calientes", "verga", "vergas", "pene", "penes", "pija", "pijas",
+            "polla", "pollas", "tetas", "tetasas", "culo", "culos", "culito", "culitos", "rico", "rica",
+            "ricos", "ricas", "horny", "hot",
+        )
+        private val ADULT_QUERY_SYNONYMS = mapOf(
+            "hentai" to listOf("hentai", "rule34", "r34", "ahegao", "ecchi"),
+            "onlyfans" to listOf("onlyfans", "0nlyfans", "only fans", "onlyfan"),
+            "onlyfan" to listOf("onlyfans", "0nlyfans", "only fans", "onlyfan"),
+            "lesbiana" to listOf("lesbiana", "lesbianas", "lesbian", "lesbica", "lesbico"),
+            "lesbianas" to listOf("lesbiana", "lesbianas", "lesbian", "lesbica", "lesbico"),
+            "lesbian" to listOf("lesbiana", "lesbianas", "lesbian", "lesbica", "lesbico"),
+            "gay" to listOf("gay", "gays"),
+            "anal" to listOf("anal", "anales"),
+            "oral" to listOf("oral", "mamada", "mamadas", "mamar", "mamando", "blowjob", "deepthroat", "chupar"),
+            "casero" to listOf("casero", "casera", "caseros", "caseras", "amateur"),
+            "casera" to listOf("casero", "casera", "caseros", "caseras", "amateur"),
+            "espanol" to listOf("espanol", "espanola", "spanish"),
+            "espanola" to listOf("espanol", "espanola", "spanish"),
+            "latina" to listOf("latina", "latinas", "latino", "latinos"),
+            "latinas" to listOf("latina", "latinas", "latino", "latinos"),
+            "milf" to listOf("milf", "madura", "maduras", "mature"),
+            "culona" to listOf("culona", "culonas", "culon", "culaso", "bigass", "fatass"),
+            "culonas" to listOf("culona", "culonas", "culon", "culaso", "bigass", "fatass"),
+            "tetas" to listOf("tetas", "tetasas", "tetona", "tetonas", "breasts", "tits", "boobs"),
+            "orgia" to listOf("orgia", "orgias", "orgy", "gangbang", "threesome"),
+            "masturbacion" to listOf("masturbacion", "masturb", "squirt"),
+            "escort" to listOf("escort", "escorts", "scort"),
+            "femboy" to listOf("femboy", "femboys", "trap"),
+            "futa" to listOf("futa", "futanari"),
+            "rubia" to listOf("rubia", "rubias", "blonde", "blondes"),
+            "rubias" to listOf("rubia", "rubias", "blonde", "blondes"),
+            "morena" to listOf("morena", "morenas", "brunette"),
+            "morenas" to listOf("morena", "morenas", "brunette"),
+            "asiatica" to listOf("asiatica", "asiaticas", "asian"),
+            "asiaticas" to listOf("asiatica", "asiaticas", "asian"),
         )
         private val ADULT_MEDIA_SUBSTRINGS = listOf(
             "porn", "xxx", "hentai", "nsfw", "onlyfans", "xvideos", "xnxx", "brazzers",

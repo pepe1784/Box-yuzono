@@ -1,7 +1,7 @@
 # TWbox — extensión de X/Twitter para ExtYomi (Aniyomi)
 
 Módulo: `src/all/twbox` · paquete `eu.kanade.tachiyomi.animeextension.all.twbox` · clase `.TwBox`
-· `extVersionCode = 7` (v14.7) · id de fuente `3371226858326243875` · `lang = all`.
+· `extVersionCode = 8` (v14.8) · id de fuente `3371226858326243875` · `lang = all`.
 
 Extensión **normal de vídeo** (`AnimeHttpSource` + `ConfigurableAnimeSource`), no `CarouselAnimeSource`.
 
@@ -80,19 +80,24 @@ FxTwitter `/2/status/<id>` devuelve **404/tombstone** para posts adultos/restrin
    el cursor `bottom` se encola para más tarde.
    Probado: `latamporn18` 17 vídeos, `xvideotrk1` 19, `animevideosx` 14 (todos sensibles),
    `SakuraHentaiSol` 5, `ditsystar_NSFW` 17, `pervyaltgirl` 6; por handle: 404.
-4. **Filtro adulto por publicación** (`isAdultMediaStatus`): la ficha se acepta si
-   `possibly_sensitive = true` o si el **texto del post** contiene un marcador adulto.
-   - Subcadenas: `porn, xxx, hentai, nsfw, onlyfans, xvideos, xnxx, brazzers, desnud, masturb,
-     cachond, ninfoman, erotic, orgia, orgasm, squirt, escort, lencer, gordibuen, culaso, culon,
-     culito, nalga, tetas, verga, polla, semen, corrida, mamad, mamand, cogiendo, cogida, cabalg,
-     excitad, horny, blowjob, deepthroat, rule34, r34, ahegao, ecchi, femboy, bigtits, bigass,
-     fatass, breasts, gangbang, threesome, creampie, orgy, cuerpito, cuerpazo, ...`
-   - Tokens exactos: `porn, porno, sexo, sexual, sex, milf, fuck, cum, suck, ass, anal, bbc, puta,
-     zorra, pija, desnuda, desnudo, caliente, mamada, mamar, coger, cuck, gooner, plug, toys, futa,
-     trap, orgasmo, tetas, verga, pene, chupar, leche, latina, chibola, ricota, ...`
-   - Solo se mira el texto del post (y `possibly_sensitive`), **no** el nombre/bio/handle de la
-     cuenta: así cuentas con nombre adulto pero vídeos normales (p. ej. `interiorporn1`, diseño de
-     interiores; o spam «Wataa» sin marcadores) no contaminan la búsqueda +18.
+4. **Filtro adulto + relevancia** (`relevantToFeed` / `isAdultMediaStatus` / `matchesAdultQuery`):
+   - La ficha debe ser adulta de verdad: `possibly_sensitive = true` o marcadores explícitos en el
+     **texto del post** (subcadenas como `porn, xxx, hentai, nsfw, onlyfans, lencer, gordibuen,
+     culaso, tetas, verga, mamand, cabalg, rule34, ...`; tokens como `porno, sexo, sexual, milf,
+     cum, dick, anal, puta, desnuda, caliente, ...`). No se mira el nombre/bio/handle de la cuenta,
+     así cuentas con nombre adulto pero vídeos normales (`interiorporn1`, diseño de interiores) o
+     spam «Wataa» sin marcadores quedan fuera.
+   - Además, si la consulta tiene términos específicos, el post (texto + nombre/handle del autor)
+     debe contener alguno de sus sinónimos: `hentai → hentai/rule34/r34/ahegao/ecchi`,
+     `onlyfans → onlyfans/0nlyfans/only fans`, `milf → milf/madura/mature`,
+     `lesbiana → lesbiana/lesbian/lesbica`, `anal`, `oral → oral/mamada/mamar/blowjob/...`,
+     `casero → casero/amateur`, `espanol → espanol/spanish`, `latina`, `culona`, `tetas`,
+     `orgia`, `masturbacion → masturb/squirt`, `escort`, `femboy`, `futa`, `rubia`, `morena`,
+     `asiatica`, etc.
+   - Los términos adultos genéricos (`porno, porn, xxx, sexo, sexual, erotico, nsfw, +18/18+,
+     adulto, desnuda, videos, mujeres, chicas, ...`) no exigen coincidencia literal: cualquier post
+     adulto verificado vale. Así `#porno`/`#sexo`/`#+18` llenan páginas con vídeos +18 reales,
+     mientras `#hentai`, `milf` o `onlyfans` solo muestran contenido de esa categoría.
 5. Las fichas aceptadas se guardan en `statusCache` y en la caché de catálogo. Al abrir una de ellas,
    `resolveStatusFromFxResponse` devuelve primero la ficha cacheada (tras el 404 de `/2/status`), sin
    volver a gastar vxTwitter.
@@ -134,6 +139,12 @@ Cloudflare/WebView de la app).
   `@cuenta` se convierte en `from:cuenta`.
 - Cada página mezcla hasta **2 temas**, con hasta **12 vídeos nuevos** por tema
   (`takeFreshStatuses`: `want`, `minReady=8`, 12 pumps; en temas adultos `minReady=want`).
+- **Relevancia en el catálogo**: `takeFreshStatuses` recibe
+  `isCatalogCandidate(...) && relevantToFeed(feed, status)` tanto para los temas como para los de
+  respaldo. En temas normales se exige que el texto o el autor contengan todos los términos
+  significativos del tema (sin acentos, mayúsculas, plurales ni stopwords); en temas adultos se
+  aplica el filtro +18 y la relevancia adulta de la sección 2.3. Cambiar «Temas del catálogo» por
+  otro texto cambia de verdad el contenido mostrado.
 - Las páginas siguientes continúan con el tema guardado en `xfeed_<modo>_<hash>_<p>`; al agotarse
   un tema, su feed sigue con pendientes → Yahoo b=61 → DDG → Bing → perfiles; si no hay nada se
   prueban hasta 2 temas de `FALLBACK_TOPICS` rotados por modo y página para no dejar la rejilla
@@ -145,8 +156,8 @@ Cloudflare/WebView de la app).
 1. `normalizeDiscoveryTerm` limpia la consulta; si queda vacía no hay resultados.
 2. `parseGuestSearch` usa el `QueryFeed` `search|<term>`:
    - Página 1 reinicia `delivered` para esa tupla de filtros; las demás no.
-   - `available()` = fichas que pasan `applySearchFilters` y no están entregadas, ordenadas por
-     Populares o Recientes.
+   - `available()` = fichas que pasan `applySearchFilters` **y `relevantToFeed`** (relevancia de
+     consulta normal o adulta) y no están entregadas, ordenadas por Populares o Recientes.
    - Mientras haya menos de 24 disponibles se llama a `pumpFeed` (normal: resuelve hasta 16 IDs;
      adulto: obtiene el siguiente perfil/página). Se corta cuando `pending` está vacío y hay
      suficiente: **24** en feeds adultos (`minReady=SEARCH_PAGE_LIMIT`) o **8** en normales
@@ -154,9 +165,16 @@ Cloudflare/WebView de la app).
      perfiles / Yahoo b=61 / Bing. Máximo 14 pumps por petición.
    - Los IDs entregados quedan en `delivered`, así que las páginas siguientes no repiten aunque
      entren fichas nuevas con más likes/fecha.
-3. Prefiltro Yahoo/DDG (título+descripción deben mencionar la consulta; Bing y perfiles no traen
-   metadatos y se conservan). No hay segundo filtro de texto sobre la ficha, para no descartar
-   resultados adultos válidos.
+3. **Relevancia** (`relevantToFeed`):
+   - Consultas normales (`matchesPlainQuery`): todos los términos significativos de la consulta
+     (normalizados sin acentos/mayúsculas, con variantes de plural y sin stopwords) deben aparecer
+     en el texto del post o en el nombre/handle del autor. Los resultados sueltos de Bing/Yahoo que
+     no mencionan la búsqueda se descartan.
+   - Consultas adultas: `isAdultMediaStatus` + `matchesAdultQuery` (ver 2.3). Los términos genéricos
+     aceptan cualquier post adulto real; los específicos exigen su término o sinónimo.
+   - Prefiltro Yahoo/DDG (título+descripción deben mencionar la consulta; Bing y perfiles no traen
+     metadatos y se conservan hasta la relevancia sobre la ficha). No hay segundo filtro literal
+     sobre el texto en adultos genéricos para no vaciar `#porno`/`#sexo`.
 4. `applySearchFilters`: contenido (Vídeos y GIFs / Solo vídeos / Solo GIFs), sensible
    (`Mostrar`/`Ocultar`), fecha (24 h, semana, mes, 3 meses, año) e idioma (`es`/`en`).
 5. Página 1 vacía y feed agotado → caché local `twbox_catalog.json`.
@@ -239,6 +257,25 @@ búsquedas de texto automáticas; la verificación de 14.6/14.7 se hizo en 0.4.1
   final en emulador de este último filtro quedó pendiente por inestabilidad del emulador tras un
   cierre inesperado.
 
+### 14.8 (relevancia de búsqueda y temas)
+
+- **Simulación con muestras reales de perfiles adultos** (28–30 medios por cuenta) aplicando
+  `isAdultMediaStatus` + `matchesAdultQuery`:
+  - `latamporn18`: 28/28 adultos → `porno` 28, `sexo` 28, `milf` 4.
+  - `ditsystar_NSFW`: 29/29 adultos → `hentai` 26, `porno`/`sexo` 29.
+  - `animevideosx`: 14/14 adultos → `hentai` 14, `porno`/`sexo` 14.
+  - `pervyaltgirl`: 4/6 adultos → `porno`/`sexo` 4.
+  - `robertokwr913` y `jacobujkz993` (spam «Wataa», `sens=false`, sin marcadores): 0/16 y 0/2.
+  - `interiorporn1` (diseño de interiores, vídeos normales): 0/3.
+  - `hentai` no acepta `latamporn18` (0) ni `onlyfans` acepta cuentas sin mención (0):
+    los términos específicos filtran de verdad.
+- Búsqueda normal y temas del catálogo: se añadió `matchesPlainQuery` (todos los términos
+  significativos en texto o autor) además del prefiltro de Yahoo/DDG, también en los temas de
+  respaldo.
+- Compilación local release 14.8 correcta (`aniyomi-all.twbox-v14.8-release.apk`). La pasada visual
+  final en emulador de esta versión quedó pendiente por la inestabilidad del emulador; la lógica de
+  relevancia se validó con las muestras anteriores.
+
 ## 8. Limitaciones y riesgos
 
 - Yahoo y DuckDuckGo devuelven 0 para términos adultos explícitos; la búsqueda adulta depende de
@@ -249,6 +286,12 @@ búsquedas de texto automáticas; la verificación de 14.6/14.7 se hizo en 0.4.1
   agota en un intento.
 - El filtro por texto/sensible puede excluir posts adultos sin texto explícito y `sens=false`; es
   deliberado para no llenar la búsqueda +18 con vídeos normales de cuentas con nombre engañoso.
+  Términos específicos muy raros (`milf`, `onlyfans`, nombres propios) pueden devolver pocos
+  resultados porque exigen coincidencia real en texto/autor.
+- En búsquedas normales se exige que todos los términos significativos aparezcan en el post o en
+  el autor; una consulta muy larga o con sinónimos no literales puede quedarse corta. Los temas
+  del catálogo usan la misma regla, por lo que un tema inexistente ya no rellena con vídeos
+  arbitrarios (el catálogo salta al siguiente tema o a los de respaldo si la página queda vacía).
 - FxTwitter: 1000 req/min por IP; pacing 85 ms. vxTwitter: Cloudflare estricto, pacing 300 ms,
   solo para fichas directas; si falla, Jina (límite público) y AllOrigins (lento/inestable).
 - La paginación es finita por feed: Yahoo b=1/b=61, DDG y las páginas de Bing/perfiles dentro del
