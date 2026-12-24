@@ -18,6 +18,7 @@ import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import keiyoushi.utils.applicationContext
 import keiyoushi.utils.getPreferencesLazy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -45,7 +46,14 @@ import java.util.concurrent.TimeUnit
  * - Funciona sin cuenta de X (no pide login ni lee cookies). El catálogo general y la búsqueda
  *   de texto descubren publicaciones con vídeo indexadas de x.com mediante la búsqueda de vídeos
  *   de Yahoo (`site:x.com ... video`), con la búsqueda de vídeos de DuckDuckGo y la de Bing como
- *   respaldos. Cada publicación se resuelve con la API pública de FxTwitter (`/2/status/<id>`).
+ *   respaldos. Cada publicación se resuelve con la API pública de FxTwitter (`/2/status/<id>`) y,
+ *   si FxTwitter la da por no disponible (posts sensibles/de adultos), con vxTwitter.
+ * - Las consultas para adultos explícitas se detectan y van directas a Bing (Yahoo/DDG devuelven
+ *   vacío para esos términos), con expansión de términos y filtro de contenido sensible mostrado
+ *   por defecto; los hashtags se normalizan sin `#` para buscar el tema.
+ * - Cada consulta/tema tiene un feed persistente con cursor de descubrimiento (Yahoo b=1 → b=61 →
+ *   DDG → páginas de Bing) y un conjunto de IDs ya entregados, de modo que deslizar carga resultados
+ *   nuevos y no repite los primeros.
  * - Las tendencias salen del endpoint de invitado de X (`trends/place.json` por región); también
  *   se pueden fijar «Temas del catálogo» propios (#etiqueta, texto libre o @cuenta).
  * - Los videos/GIF de X (`video`/`animated_gif`) son reproducibles; las fotos (`photo`) no entran
@@ -102,6 +110,23 @@ class TwBox :
             .build()
     }
 
+    // Browser-like headers for the direct vxTwitter call (Cloudflare-friendly).
+    private val vxDirectHeaders: Headers by lazy {
+        Headers.Builder()
+            .add("User-Agent", UA)
+            .add("Accept", "application/json, text/plain, */*")
+            .add("Accept-Language", "es-ES,es;q=0.9,en;q=0.8")
+            .add("Referer", "https://www.vxtwitter.com/")
+            .add("Origin", "https://www.vxtwitter.com")
+            .add("sec-ch-ua", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+            .add("sec-ch-ua-mobile", "?0")
+            .add("sec-ch-ua-platform", "\"Windows\"")
+            .add("Sec-Fetch-Dest", "empty")
+            .add("Sec-Fetch-Mode", "cors")
+            .add("Sec-Fetch-Site", "same-site")
+            .build()
+    }
+
     // ============================ Catalogue ============================
 
     override fun popularAnimeRequest(page: Int): Request = catalogRequest(page, MODE_POPULAR)
@@ -118,9 +143,12 @@ class TwBox :
         .build()
 
     /**
-     * Guest catalogue: each page mixes videos discovered for [CATALOG_TOPICS_PER_PAGE] topics
-     * (live X trends by default, or the user's custom topics). Topics with no video posts are
-     * skipped, and the next page resumes at the next topic.
+     * Guest catalogue built from per-topic feeds. Each page mixes up to
+     * [CATALOG_TOPICS_PER_PAGE] topics, each contributing at most [CATALOG_PER_TOPIC_TAKE] fresh
+     * videos, so swiping keeps loading different posts: every topic feed keeps its own discovery
+     * cursor and delivered set (Yahoo page 1 → Yahoo page 2 → DuckDuckGo → Bing pages). When
+     * custom topics run out, general fallback topics keep the catalogue alive instead of showing an
+     * empty grid.
      */
     private fun parseCatalog(response: Response, mode: String): AnimesPage {
         val page = response.request.header(HEADER_PAGE)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
@@ -134,11 +162,7 @@ class TwBox :
         val start = ((stored ?: 0) % topics.size + topics.size) % topics.size
         val collected = LinkedHashMap<String, FxStatus>()
         val usedTopics = mutableListOf<String>()
-        // With a long topic list (live trends) pages may wrap around and start again from the first
-        // topic. Short custom lists are exhausted after a single pass instead of repeating the same
-        // small set forever (which would also make the grid auto-load identical pages).
         val canCycle = topics.size > CATALOG_TOPICS_PER_PAGE * 2
-        val enrichLimit = if (canCycle) DDG_ENRICH_PER_TOPIC else DDG_ENRICH_PER_CUSTOM_TOPIC
         val remaining = if (canCycle) topics.size else (topics.size - start).coerceAtLeast(1)
         val maxTries = minOf(CATALOG_TOPIC_TRIES, remaining)
         val minTopics = minOf(CATALOG_MIN_TOPICS, maxTries)
@@ -147,21 +171,54 @@ class TwBox :
             if (tried >= minTopics && collected.size >= X_FEED_PAGE_LIMIT) break
             if (tried >= CATALOG_TOPICS_PER_PAGE && collected.size >= CATALOG_MIN_PAGE) break
             val topic = topics[(start + tried) % topics.size]
-            val candidates = topicStatuses(topic, enrichLimit)
-                .filter { isCatalogCandidate(it, includeGifs, hideSensitive) }
-            if (candidates.isNotEmpty()) {
+            val feed = topicFeed(topic)
+            if (feed.term.isEmpty()) {
+                tried++
+                continue
+            }
+            val want = minOf(X_FEED_PAGE_LIMIT - collected.size, CATALOG_PER_TOPIC_TAKE)
+            val statuses = takeFreshStatuses(
+                feed = feed,
+                deliveryKey = "cat_$mode",
+                want = want,
+                minReady = minOf(want, CATALOG_TOPIC_MIN_READY),
+                maxPumps = CATALOG_TOPIC_PUMPS,
+            ) { status -> isCatalogCandidate(status, includeGifs, hideSensitive) }
+            if (statuses.isNotEmpty()) {
                 usedTopics += topic
-                candidates.forEach { status ->
+                statuses.forEach { status ->
                     if (collected.size < X_FEED_PAGE_LIMIT) collected.putIfAbsent(status.id, status)
                 }
             }
             tried++
         }
 
+        var fallbackUsed = false
+        if (collected.isEmpty()) {
+            for (attempt in 0 until CATALOG_FALLBACK_TRIES) {
+                val fallback = fallbackTopic(mode, page, attempt)
+                val statuses = takeFreshStatuses(
+                    feed = topicFeed(fallback),
+                    deliveryKey = "cat_$mode",
+                    want = X_FEED_PAGE_LIMIT,
+                    minReady = CATALOG_TOPIC_MIN_READY,
+                    maxPumps = CATALOG_TOPIC_PUMPS + 2,
+                ) { status -> isCatalogCandidate(status, includeGifs, hideSensitive) }
+                if (statuses.isNotEmpty()) {
+                    fallbackUsed = true
+                    usedTopics += "respaldo:$fallback"
+                    statuses.forEach { status ->
+                        if (collected.size < X_FEED_PAGE_LIMIT) collected.putIfAbsent(status.id, status)
+                    }
+                    break
+                }
+            }
+        }
+
         val next = (start + tried) % topics.size
-        val hasNext = collected.isNotEmpty() && (start + tried < topics.size || canCycle)
+        val hasNext = collected.isNotEmpty()
         if (collected.isNotEmpty()) {
-            saveXFeedIndex(mode, topics, page + 1, next)
+            saveXFeedIndex(mode, topics, page + 1, if (fallbackUsed) start else next)
             cachePosts(collected.values.toList())
         }
         if (collected.isEmpty()) {
@@ -180,9 +237,16 @@ class TwBox :
         Log.d(
             TAG,
             "catálogo $mode p$page: ${entries.size} vídeos (${collected.size} candidatos) de " +
-                "[${usedTopics.joinToString(" | ").take(120)}]; siguiente=$next, más=$hasNext",
+                "[${usedTopics.joinToString(" | ").take(140)}]; siguiente=$next, más=$hasNext",
         )
         return AnimesPage(entries, hasNext)
+    }
+
+    private fun fallbackTopic(mode: String, page: Int, attempt: Int): String {
+        val base = if (mode == MODE_POPULAR) 0 else FALLBACK_TOPICS.size / 2
+        val raw = base + page - 1 + attempt * 3
+        val index = (raw % FALLBACK_TOPICS.size + FALLBACK_TOPICS.size) % FALLBACK_TOPICS.size
+        return FALLBACK_TOPICS[index]
     }
 
     private fun catalogTopics(): List<String> {
@@ -192,25 +256,21 @@ class TwBox :
         return trends.ifEmpty { FALLBACK_TOPICS }
     }
 
-    /** Returns the full posts found for one catalogue topic (already resolved via FxTwitter). */
-    private fun topicStatuses(topic: String, enrichLimit: Int): List<FxStatus> {
+    /** Converts a catalogue topic line into the search term used for discovery. */
+    private fun topicBase(topic: String): String {
         val clean = topic.trim().take(MAX_TOPIC_LENGTH)
         val first = clean.substringBefore(' ')
         val rest = clean.substringAfter(' ', "").trim()
-        val base = if (first.startsWith("@") && first.length in 2..16) {
+        return if (first.startsWith("@") && first.length in 2..16) {
             "from:${first.drop(1)}" + if (rest.isEmpty()) "" else " $rest"
         } else {
             clean
         }
-        val ids = discoverStatusIds(base)
-        if (ids.isEmpty()) return emptyList()
-        val statuses = enrichStatuses(ids, enrichLimit)
-        Log.d(
-            TAG,
-            "tema '$clean': ${ids.size} refs, ${statuses.size} fichas, " +
-                "${statuses.count { it.playableVideos.isNotEmpty() }} con vídeo",
-        )
-        return statuses
+    }
+
+    private fun topicFeed(topic: String): QueryFeed {
+        val term = normalizeDiscoveryTerm(topicBase(topic))
+        return getOrCreateFeed("cat|${term.lowercase(Locale.US)}", term, catalog = true)
     }
 
     private fun filterStatuses(
@@ -311,21 +371,19 @@ class TwBox :
 
     private fun parseStatusSearch(response: Response): AnimesPage {
         val body = response.use { it.body.string() }
-        val parsed = parseFxStatusResponse(body)
-        val status = parsed?.status ?: throw Exception(
-            "FxTwitter no devolvió la publicación (${parsed?.message ?: "HTTP ${response.code}"}).",
-        )
-        if (status.id.isBlank()) throw Exception("La publicación no tiene ID.")
-        rememberStatus(status)
+        val status = resolveStatusFromFxResponse(response, body)
+            ?: throw Exception("La publicación no está disponible en FxTwitter ni vxTwitter (HTTP ${response.code}).")
         cachePosts(listOf(status))
         return AnimesPage(listOf(animeFromStatus(status)), false)
     }
 
     /**
-     * Guest text search: discover X video posts through Yahoo/DuckDuckGo video search, enrich them
-     * with FxTwitter, keep the relevant ones, apply all filters locally, sort and slice. The whole
-     * batch is cached in memory so following pages do not repeat the network work. If discovery
-     * yields nothing, the local catalogue cache answers as a last resort.
+     * Guest text search backed by a persistent per-query feed. Each call delivers the next fresh
+     * results for the requested page (never repeating already delivered IDs): it pumps discovery
+     * and resolution until it has a full page, or less if the current discovery batch ran dry, in
+     * which case `hasNext` stays true so swiping fetches the next Yahoo/Bing page. Adult queries
+     * skip Yahoo/DuckDuckGo (they return nothing for explicit terms) and use Bing video pages with
+     * adult term expansion; vxTwitter resolves media that FxTwitter tombstones.
      */
     private fun parseGuestSearch(response: Response): AnimesPage {
         val request = response.request
@@ -335,53 +393,51 @@ class TwBox :
         response.close()
         if (query.isEmpty()) return AnimesPage(emptyList(), false)
 
-        val cacheKey = "$query|${encodeFilters(state)}"
-        val now = System.currentTimeMillis()
-        val cached = synchronized(guestSearchCache) {
-            guestSearchCache[cacheKey]?.takeIf { now - it.first < SEARCH_CACHE_TTL_MS }?.second
-        }
-        var results: List<FxStatus>? = cached
-        if (results == null) {
-            val cleanQuery = query.replace(FILTER_VIDEO_REGEX, " ")
-                .replace(WHITESPACE_REGEX, " ")
-                .trim()
-            val refs = discoverVideoRefs(cleanQuery)
-            val candidateRefs = prefilterRefs(refs, cleanQuery)
-            val ids = candidateRefs.map { it.id }
-            val statuses = enrichStatuses(ids, SEARCH_ENRICH_LIMIT)
-            val relevant = relevantStatuses(statuses, cleanQuery)
-            val filtered = applySearchFilters(relevant, state)
-            val sorted = if (state.sort == SORT_LATEST) {
-                filtered.sortedByDescending { it.created_timestamp ?: 0L }
+        val term = normalizeDiscoveryTerm(query)
+        if (term.isEmpty()) return AnimesPage(emptyList(), false)
+        val feed = getOrCreateFeed("search|${term.lowercase(Locale.US)}", term, catalog = false)
+        val pageItems: List<FxStatus>
+        val hasNext: Boolean
+        synchronized(feed) {
+            val filterKey = encodeFilters(state)
+            val delivered: MutableSet<String> = if (page <= 1) {
+                HashSet<String>().also { feed.delivered[filterKey] = it }
             } else {
-                filtered.sortedWith(
-                    compareByDescending<FxStatus> { popularity(it) }
-                        .thenByDescending { it.created_timestamp ?: 0L },
-                )
+                feed.delivered.getOrPut(filterKey) { HashSet() }
             }
-            results = sorted
-            if (sorted.isNotEmpty()) {
-                cachePosts(sorted)
-                synchronized(guestSearchCache) {
-                    guestSearchCache[cacheKey] = now to sorted
-                    while (guestSearchCache.size > SEARCH_CACHE_SIZE) {
-                        val oldest = guestSearchCache.keys.firstOrNull() ?: break
-                        guestSearchCache.remove(oldest)
-                    }
+            fun available(): List<FxStatus> {
+                val filtered = applySearchFilters(feed.statuses, state).filter { it.id !in delivered }
+                return if (state.sort == SORT_LATEST) {
+                    filtered.sortedByDescending { it.created_timestamp ?: 0L }
+                } else {
+                    filtered.sortedWith(
+                        compareByDescending<FxStatus> { popularity(it) }
+                            .thenByDescending { it.created_timestamp ?: 0L },
+                    )
                 }
             }
+            var avail = available()
+            var pumps = 0
+            while (avail.size < SEARCH_PAGE_LIMIT && pumps < SEARCH_MAX_PUMPS_PER_PAGE) {
+                if (feed.pending.isEmpty() && feed.exhausted) break
+                if (feed.pending.isEmpty() && avail.size >= SEARCH_MIN_PAGE_RESULTS) break
+                if (!pumpFeed(feed, FEED_FETCH_BATCH)) break
+                pumps++
+                avail = available()
+            }
+            pageItems = avail.take(SEARCH_PAGE_LIMIT)
+            pageItems.forEach { delivered.add(it.id) }
+            val remaining = available().isNotEmpty()
+            hasNext = remaining || !feed.exhausted || feed.pending.isNotEmpty()
             Log.d(
                 TAG,
-                "búsqueda invitado '$query' (${encodeFilters(state)}): ${refs.size} refs, " +
-                    "${ids.size} candidatos, ${statuses.size} fichas, ${relevant.size} relevantes, " +
-                    "${sorted.size} resultados",
+                "búsqueda invitado '$query' (${encodeFilters(state)}) p$page: " +
+                    "fichas=${feed.statuses.size}, entregados=${delivered.size}, pumps=$pumps, " +
+                    "resultados=${pageItems.size}, más=$hasNext, feedAgotado=${feed.exhausted}",
             )
         }
-
-        val all = results.orEmpty()
-        val from = (page - 1) * SEARCH_PAGE_LIMIT
-        if (from >= all.size) {
-            if (page == 1 && all.isEmpty()) {
+        if (pageItems.isEmpty()) {
+            if (page == 1) {
                 val local = localSearchAnimes(query, state, page = 1, limit = SEARCH_PAGE_LIMIT)
                 if (local.isNotEmpty()) {
                     Log.d(TAG, "búsqueda '$query' sin resultados en red: ${local.size} de caché local")
@@ -390,37 +446,8 @@ class TwBox :
             }
             return AnimesPage(emptyList(), false)
         }
-        val slice = all.subList(from, minOf(from + SEARCH_PAGE_LIMIT, all.size))
-            .map { animeFromStatus(it) }
-        val hasNext = from + SEARCH_PAGE_LIMIT < all.size
-        return AnimesPage(slice, hasNext)
-    }
-
-    /**
-     * Search-discovery results mix loose matches (accounts with a similar name, unrelated popular
-     * videos). Keep posts whose text/author contains every meaningful query token; if that would
-     * drop everything (e.g. the word only appeared in an indexed title), keep the discovery list.
-     */
-    private fun relevantStatuses(statuses: List<FxStatus>, rawQuery: String): List<FxStatus> {
-        val tokens = queryTokens(rawQuery)
-        if (tokens.isEmpty() || statuses.isEmpty()) return statuses
-        val matched = statuses.filter { status ->
-            val haystack = normalizeSearch(
-                buildString {
-                    append(status.text)
-                    append(' ')
-                    append(status.author?.name.orEmpty())
-                    append(' ')
-                    append(status.author?.screen_name.orEmpty())
-                    append(' ')
-                    append(status.handle)
-                    append(' ')
-                    append(status.quote?.text.orEmpty())
-                },
-            )
-            tokens.all { token -> tokenVariants(token).any { haystack.contains(it) } }
-        }
-        return matched.ifEmpty { statuses }
+        cachePosts(pageItems)
+        return AnimesPage(pageItems.map { animeFromStatus(it) }, hasNext)
     }
 
     private fun queryTokens(rawQuery: String): List<String> = rawQuery.split(WHITESPACE_REGEX)
@@ -473,7 +500,7 @@ class TwBox :
                 CONTENT_GIFS_ONLY -> videos.all { it.type == "gif" }
                 else -> true
             }
-            val sensitiveOk = state.sensitive == SENSITIVE_SHOW || status.possibly_sensitive != true
+            val sensitiveOk = state.sensitive != SENSITIVE_HIDE || status.possibly_sensitive != true
             val periodOk = cutoff == null || (status.created_timestamp ?: Long.MAX_VALUE) >= cutoff
             val languageOk = matchesLanguage(status.lang, state.language)
             contentOk && sensitiveOk && periodOk && languageOk
@@ -508,7 +535,7 @@ class TwBox :
                     CONTENT_GIFS_ONLY -> post.hasGif && !post.hasVideo
                     else -> true
                 }
-                val sensitiveOk = state.sensitive == SENSITIVE_SHOW || !post.sensitive
+                val sensitiveOk = state.sensitive != SENSITIVE_HIDE || !post.sensitive
                 val periodOk = cutoff == null || post.created >= cutoff
                 val languageOk = matchesLanguage(post.lang, state.language)
                 contentOk && sensitiveOk && periodOk && languageOk
@@ -602,11 +629,8 @@ class TwBox :
 
     override fun animeDetailsParse(response: Response): SAnime {
         val body = response.use { it.body.string() }
-        val parsed = parseFxStatusResponse(body)
-        val status = parsed?.status ?: throw Exception(
-            "FxTwitter no devolvió la publicación (${parsed?.message ?: "HTTP ${response.code}"}).",
-        )
-        rememberStatus(status)
+        val status = resolveStatusFromFxResponse(response, body)
+            ?: throw Exception("La publicación no está disponible en FxTwitter ni vxTwitter (HTTP ${response.code}).")
         cachePosts(listOf(status))
         return animeFromStatus(status)
     }
@@ -769,21 +793,143 @@ class TwBox :
         }
     }
 
-    private fun fetchStatus(id: String): FxStatus? = try {
-        paceFxRequest()
-        client.newCall(apiGet(fxStatusUrl(id))).execute().use { response ->
-            if (!response.isSuccessful) {
-                Log.w(TAG, "status $id -> HTTP ${response.code}")
-                null
-            } else {
-                val status = parseFxStatusResponse(response.body.string())?.status
-                if (status != null) rememberStatus(status)
-                status
+    private fun statusIdFromFxResponse(response: Response): String? = response.request.url.pathSegments.lastOrNull()?.takeIf { BARE_STATUS_ID_REGEX.matches(it) }
+
+    /**
+     * Resolves a status from an already executed FxTwitter response. If FxTwitter returns an error
+     * or a tombstone/empty status (usual for adult/age-restricted posts), vxTwitter's legacy API is
+     * tried, which still serves those posts with direct MP4 media URLs.
+     */
+    private fun resolveStatusFromFxResponse(response: Response, body: String): FxStatus? {
+        val parsed = parseFxStatusResponse(body)
+        val direct = parsed?.status?.takeIf { it.id.isNotBlank() }
+        if (direct != null) {
+            rememberStatus(direct)
+            return direct
+        }
+        val id = statusIdFromFxResponse(response) ?: return null
+        val fallback = fetchVxStatus(id)
+        if (fallback != null) rememberStatus(fallback)
+        return fallback
+    }
+
+    /**
+     * vxTwitter is stricter than FxTwitter (Cloudflare challenges on bursts) and is only used as a
+     * fallback, so its request starts are spaced out further apart.
+     */
+    private fun paceVxRequest() {
+        val waitMs = synchronized(vxThrottleLock) {
+            val now = System.currentTimeMillis()
+            val slot = maxOf(now, vxNextRequestAt)
+            vxNextRequestAt = slot + VX_MIN_REQUEST_INTERVAL_MS
+            slot - now
+        }
+        if (waitMs > 0) {
+            try {
+                Thread.sleep(waitMs)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
             }
         }
-    } catch (e: Exception) {
-        Log.e(TAG, "status $id: fallo de red", e)
-        null
+    }
+
+    /**
+     * Resolves an adult/age-restricted post through vxTwitter. Direct api.vxtwitter.com is tried
+     * first; if Cloudflare challenges the direct call from OkHttp, the same JSON is fetched through
+     * r.jina.ai and, as a last resort, api.allorigins.win.
+     */
+    private fun fetchVxStatus(id: String): FxStatus? {
+        val vxUrl = "https://api.vxtwitter.com/status/$id"
+        // 1. Direct vxTwitter API.
+        paceVxRequest()
+        try {
+            client.newCall(GET(vxUrl, vxDirectHeaders)).execute().use { response ->
+                if (response.isSuccessful) {
+                    val body = response.body.string()
+                    parseVxStatusResponse(body, id)?.let { return it }
+                    // HTTP 200 with HTML/other JSON is vxTwitter's own "could not scan this post"
+                    // answer (unavailable/deleted); Jina/AllOrigins would return the same, so skip.
+                    Log.d(TAG, "vxTwitter directo $id -> sin ficha (${body.length} bytes)")
+                    return null
+                }
+                Log.d(TAG, "vxTwitter directo $id -> HTTP ${response.code}")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "vxTwitter directo $id: ${e.message}")
+        }
+
+        // 2. Jina reader (fetches vxTwitter server-side and wraps the JSON in data.content).
+        paceVxRequest()
+        try {
+            client.newCall(GET("https://r.jina.ai/$vxUrl", headers)).execute().use { response ->
+                if (response.isSuccessful) {
+                    val body = response.body.string()
+                    parseJinaVxStatusResponse(body, id)?.let { status ->
+                        Log.d(TAG, "vxTwitter $id resuelto vía Jina")
+                        return status
+                    }
+                    Log.d(TAG, "Jina vx $id -> respuesta sin JSON (${body.length} bytes)")
+                } else {
+                    Log.d(TAG, "Jina vx $id -> HTTP ${response.code}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Jina vx $id: ${e.message}")
+        }
+
+        // 3. AllOrigins raw proxy (slower, but returns the original vx JSON untouched).
+        paceVxRequest()
+        try {
+            val proxyUrl = "https://api.allorigins.win/raw".toHttpUrl().newBuilder()
+                .addQueryParameter("url", vxUrl)
+                .build()
+            client.newCall(GET(proxyUrl.toString(), headers)).execute().use { response ->
+                if (response.isSuccessful) {
+                    val body = response.body.string()
+                    parseVxStatusResponse(body, id)?.let { status ->
+                        Log.d(TAG, "vxTwitter $id resuelto vía AllOrigins")
+                        return status
+                    }
+                    Log.d(TAG, "AllOrigins vx $id -> respuesta no JSON (${body.length} bytes)")
+                } else {
+                    Log.d(TAG, "AllOrigins vx $id -> HTTP ${response.code}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "AllOrigins vx $id: ${e.message}")
+        }
+        return null
+    }
+
+    private fun fetchStatus(id: String, allowVx: Boolean = true): FxStatus? {
+        var fxCode: Int? = null
+        try {
+            paceFxRequest()
+            client.newCall(apiGet(fxStatusUrl(id))).execute().use { response ->
+                fxCode = response.code
+                if (response.isSuccessful) {
+                    val status = parseFxStatusResponse(response.body.string())?.status
+                    if (status != null && status.id.isNotBlank()) {
+                        rememberStatus(status)
+                        return status
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "status $id FxTwitter: ${e.message}")
+        }
+        if (!allowVx) {
+            Log.d(TAG, "status $id no disponible en FxTwitter (HTTP ${fxCode ?: "?"}); vxTwitter omitido")
+            return null
+        }
+        val fallback = fetchVxStatus(id)
+        if (fallback != null) {
+            Log.d(TAG, "status $id resuelto por vxTwitter (FxTwitter HTTP ${fxCode ?: "?"})")
+            rememberStatus(fallback)
+            return fallback
+        }
+        Log.w(TAG, "status $id no disponible (FxTwitter HTTP ${fxCode ?: "?"}, vxTwitter sin datos)")
+        return null
     }
 
     // ================================ Video =============================
@@ -800,11 +946,8 @@ class TwBox :
     override fun videoListParse(response: Response): List<Video> {
         val index = response.request.header(HEADER_VIDEO_INDEX)?.toIntOrNull() ?: 0
         val body = response.use { it.body.string() }
-        val parsed = parseFxStatusResponse(body)
-        val status = parsed?.status ?: throw Exception(
-            "FxTwitter no devolvió la publicación (${parsed?.message ?: "HTTP ${response.code}"}).",
-        )
-        rememberStatus(status)
+        val status = resolveStatusFromFxResponse(response, body)
+            ?: throw Exception("La publicación no está disponible en FxTwitter ni vxTwitter (HTTP ${response.code}).")
         val items = status.playableVideos
         val item = items.getOrNull(index) ?: items.firstOrNull()
             ?: throw Exception("La publicación no tiene vídeos reproducibles.")
@@ -886,32 +1029,235 @@ class TwBox :
 
     // ==================== Discovery, trends and X API ====================
 
-    /**
-     * Finds X video posts for a plain query (already stripped of `filter:video`). Yahoo's video
-     * search with `site:x.com` indexes real X video posts and works without an account; DuckDuckGo
-     * video search and Bing's video search are used as fallbacks when Yahoo fails or has no matches.
-     */
-    private fun discoverVideoRefs(baseQuery: String): List<DdgVideoRef> {
-        val clean = baseQuery.replace(WHITESPACE_REGEX, " ").trim().take(MAX_QUERY)
-        if (clean.isEmpty()) return emptyList()
-        val term = clean.replace(SITE_X_REGEX, " ").replace(WHITESPACE_REGEX, " ").trim()
-        if (term.isEmpty()) return emptyList()
-        val siteQuery = "site:x.com $term video"
-        val fromYahoo = yahooVideoSearch(siteQuery, offset = 1)
-        if (fromYahoo.isNotEmpty()) return fromYahoo
-        val fromDdg = ddgVideoSearch(siteQuery)
-        if (fromDdg.isNotEmpty()) {
-            Log.d(TAG, "Yahoo vacío para '$term'; DDG aportó ${fromDdg.size} refs")
-            return fromDdg
-        }
-        val fromBing = bingVideoSearch("x.com $term filter:video")
-        if (fromBing.isNotEmpty()) {
-            Log.d(TAG, "Yahoo/DDG vacíos para '$term'; Bing aportó ${fromBing.size} refs")
-        }
-        return fromBing.map { DdgVideoRef(id = it, user = "", title = null, description = null, thumbnail = null) }
+    /** Persistent discovery/resolution state for one search query or catalogue topic. */
+    private class QueryFeed(
+        val term: String,
+        val adult: Boolean,
+        val bingTerms: List<String>,
+        val discoveryCap: Int,
+    ) {
+        val pending = ArrayDeque<String>()
+        val enqueued = HashSet<String>()
+        val attempted = HashSet<String>()
+        val statuses = ArrayList<FxStatus>()
+        val statusIds = HashSet<String>()
+        val delivered = HashMap<String, MutableSet<String>>()
+        var yahooActive = !adult
+        var yahooOffset = 1
+        var ddgDone = adult
+        var bingJob = 0
+        var discoveryRequests = 0
+        var exhausted = false
     }
 
-    private fun discoverStatusIds(baseQuery: String): List<String> = discoverVideoRefs(baseQuery).map { it.id }
+    /** Removes operators/hash marks and repeated spaces from a query before using it for discovery. */
+    private fun normalizeDiscoveryTerm(raw: String): String = raw
+        .replace(FILTER_VIDEO_REGEX, " ")
+        .replace(SITE_X_REGEX, " ")
+        .replace('#', ' ')
+        .replace(WHITESPACE_REGEX, " ")
+        .trim()
+        .take(MAX_QUERY)
+
+    private fun getOrCreateFeed(key: String, term: String, catalog: Boolean): QueryFeed = synchronized(queryFeedLock) {
+        queryFeedCache.getOrPut(key) {
+            val adult = isAdultTerm(term)
+            val cap = when {
+                !catalog -> SEARCH_DISCOVERY_CAP
+                adult -> CATALOG_ADULT_DISCOVERY_CAP
+                else -> CATALOG_DISCOVERY_CAP
+            }
+            QueryFeed(
+                term = term,
+                adult = adult,
+                bingTerms = if (adult) adultExpansionTerms(term) else listOf(term),
+                discoveryCap = cap,
+            )
+        }
+    }
+
+    private fun feedSiteQuery(term: String): String = "site:x.com $term video"
+
+    /**
+     * Adds the next discovery source's references to the feed queue: Yahoo b=1, Yahoo b=61,
+     * DuckDuckGo, then Bing video pages for every term/template/page combination (terms
+     * interleaved so the first pages of each term arrive quickly). Returns true if at least one new
+     * ID was queued.
+     */
+    private fun fillFeedPending(feed: QueryFeed): Boolean {
+        while (!feed.exhausted) {
+            if (feed.discoveryRequests >= feed.discoveryCap) {
+                feed.exhausted = true
+                return false
+            }
+            val siteQuery = feedSiteQuery(feed.term)
+            if (feed.yahooActive) {
+                val offset = feed.yahooOffset
+                feed.yahooOffset = if (offset == 1) 61 else 0
+                if (offset == 61) feed.yahooActive = false
+                feed.discoveryRequests++
+                val rawRefs = yahooVideoSearch(siteQuery, offset)
+                if (rawRefs.isNotEmpty()) {
+                    if (enqueueRefs(feed, prefilterRefs(rawRefs, feed.term))) return true
+                } else if (offset == 1) {
+                    // No first page: skip the second one and go to the fallbacks.
+                    feed.yahooActive = false
+                }
+                continue
+            }
+            if (!feed.ddgDone) {
+                feed.ddgDone = true
+                feed.discoveryRequests++
+                val rawRefs = ddgVideoSearch(siteQuery)
+                if (rawRefs.isNotEmpty() && enqueueRefs(feed, prefilterRefs(rawRefs, feed.term))) return true
+                continue
+            }
+            if (feed.bingTerms.isNotEmpty()) {
+                val job = feed.bingJob
+                val termIdx = job % feed.bingTerms.size
+                val afterTerm = job / feed.bingTerms.size
+                val pageIdx = afterTerm % BING_FIRST_PAGES.size
+                val templateIdx = afterTerm / BING_FIRST_PAGES.size
+                if (templateIdx >= BING_SEARCH_TEMPLATES) {
+                    feed.exhausted = true
+                    return false
+                }
+                feed.bingJob++
+                feed.discoveryRequests++
+                val bingTerm = feed.bingTerms[termIdx]
+                val query = bingTemplateQuery(templateIdx, bingTerm)
+                val first = BING_FIRST_PAGES[pageIdx]
+                val ids = bingVideoSearchPage(query, first)
+                if (ids.isNotEmpty()) {
+                    val refs = ids.map { id ->
+                        DdgVideoRef(id = id, user = "", title = null, description = null, thumbnail = null)
+                    }
+                    if (enqueueRefs(feed, prefilterRefs(refs, feed.term))) return true
+                }
+                continue
+            }
+            feed.exhausted = true
+        }
+        return false
+    }
+
+    private fun enqueueRefs(feed: QueryFeed, refs: List<DdgVideoRef>): Boolean {
+        var added = false
+        for (ref in refs) {
+            if (ref.id.isBlank()) continue
+            if (feed.enqueued.add(ref.id)) {
+                feed.pending.addLast(ref.id)
+                added = true
+            }
+        }
+        return added
+    }
+
+    /** Resolves up to [maxIds] queued IDs and appends the resolved statuses to the feed. */
+    private fun pumpFeed(feed: QueryFeed, maxIds: Int): Boolean {
+        if (feed.pending.isEmpty()) {
+            if (!fillFeedPending(feed)) return false
+        }
+        val batch = ArrayList<String>(maxIds)
+        while (batch.size < maxIds && feed.pending.isNotEmpty()) {
+            val id = feed.pending.removeFirst()
+            if (feed.attempted.add(id)) batch += id
+        }
+        if (batch.isEmpty()) return false
+        val fetched = enrichStatuses(batch, batch.size, allowVx = feed.adult)
+        for (status in fetched) {
+            if (feed.statusIds.add(status.id)) feed.statuses.add(status)
+        }
+        return true
+    }
+
+    /**
+     * Pulls fresh, filtered statuses from a feed (used by catalogue topics). Stops early once the
+     * current discovery batch produced [minReady] items so the next swipe fetches the following
+     * Yahoo/Bing page instead of stalling on a topic with few videos.
+     */
+    private fun takeFreshStatuses(
+        feed: QueryFeed,
+        deliveryKey: String,
+        want: Int,
+        minReady: Int,
+        maxPumps: Int,
+        passes: (FxStatus) -> Boolean,
+    ): List<FxStatus> = synchronized(feed) {
+        val delivered = feed.delivered.getOrPut(deliveryKey) { HashSet() }
+        fun available(): List<FxStatus> = feed.statuses.filter { it.id !in delivered && passes(it) }
+        var avail = available()
+        var pumps = 0
+        while (avail.size < want && pumps < maxPumps) {
+            if (feed.pending.isEmpty() && feed.exhausted) break
+            if (feed.pending.isEmpty() && avail.size >= minReady) break
+            if (!pumpFeed(feed, FEED_FETCH_BATCH)) break
+            pumps++
+            avail = available()
+        }
+        val picked = avail.sortedByDescending { it.created_timestamp ?: 0L }.take(want)
+        picked.forEach { delivered.add(it.id) }
+        Log.d(
+            TAG,
+            "feed '${feed.term}' ($deliveryKey): ${picked.size} nuevos, pumps=$pumps, " +
+                "fichas=${feed.statuses.size}, pendientes=${feed.pending.size}, agotado=${feed.exhausted}",
+        )
+        picked
+    }
+
+    private fun isAdultTerm(term: String): Boolean {
+        val normalized = normalizeSearch(term)
+        val tokens = normalized.split(ADULT_TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
+        return tokens.any { it in ADULT_KEYWORDS }
+    }
+
+    /**
+     * Explicit adult queries are blocked by Yahoo/DuckDuckGo, so they go straight to Bing with a
+     * few related adult terms; this also gives search enough results for thin terms like "sexo".
+     */
+    private fun adultExpansionTerms(term: String): List<String> {
+        val normalized = normalizeSearch(term)
+        val terms = mutableListOf(term)
+        when {
+            normalized.contains("porno") || normalized.contains("porn") || normalized.contains("xxx") ||
+                normalized.contains("pornografia") ->
+                terms += listOf("porno", "porn", "xxx", "sexo")
+            normalized.contains("sexo") || normalized.contains("sexual") ->
+                terms += listOf("sexo", "erotico", "porno", "porn", "xxx")
+            normalized.contains("hentai") -> terms += listOf("hentai", "anime hentai")
+            normalized.contains("onlyfans") -> terms += listOf("onlyfans", "porno", "erotico", "porn")
+            normalized.contains("nsfw") -> terms += listOf("nsfw", "porno", "erotico", "porn")
+            normalized.contains("erotic") -> terms += listOf("erotico", "porno", "porn", "sexo")
+            else -> terms += listOf("porno", "erotico", "porn", "sexo")
+        }
+        val out = LinkedHashSet<String>()
+        terms.forEach { raw ->
+            val clean = normalizeDiscoveryTerm(raw)
+            if (clean.isNotEmpty()) out += clean
+        }
+        return out.toList()
+    }
+
+    private fun bingTemplateQuery(templateIndex: Int, term: String): String = when (templateIndex) {
+        0 -> "x.com $term"
+        1 -> "x.com $term video"
+        2 -> "$term x.com video"
+        3 -> "x.com $term filter:video"
+        else -> "site:x.com $term video"
+    }
+
+    private fun bingVideoSearchPage(query: String, first: Int): List<String> {
+        val url = "https://www.bing.com/videos/search".toHttpUrl().newBuilder()
+            .addQueryParameter("q", query)
+            .addQueryParameter("first", first.toString())
+            .addQueryParameter("count", "35")
+            .addQueryParameter("FORM", "HDRSC2")
+            .build()
+        val html = getText(url, webHeaders) ?: return emptyList()
+        val ids = parseXStatusIdsFromHtml(html)
+        if (ids.isNotEmpty()) Log.d(TAG, "Bing '$query' first=$first -> ${ids.size} refs")
+        return ids
+    }
 
     /** Yahoo video search lists ~60 X posts per page; `b` is the 1-based result offset. */
     private fun yahooVideoSearch(query: String, offset: Int = 1): List<DdgVideoRef> {
@@ -973,22 +1319,6 @@ class TwBox :
         return refs
     }
 
-    private fun bingVideoSearch(query: String): List<String> {
-        val ids = LinkedHashSet<String>()
-        for (first in BING_FIRST_PAGES) {
-            val url = "https://www.bing.com/videos/search".toHttpUrl().newBuilder()
-                .addQueryParameter("q", query)
-                .addQueryParameter("first", first.toString())
-                .addQueryParameter("count", "35")
-                .addQueryParameter("FORM", "HDRSC2")
-                .build()
-            val html = getText(url, webHeaders) ?: continue
-            ids += parseXStatusIdsFromHtml(html)
-            if (ids.size >= BING_ENOUGH_IDS) break
-        }
-        return ids.toList()
-    }
-
     private fun getText(url: HttpUrl, requestHeaders: Headers): String? = try {
         client.newCall(GET(url.toString(), requestHeaders)).execute().use { response ->
             if (!response.isSuccessful) {
@@ -1004,32 +1334,61 @@ class TwBox :
     }
 
     /**
-     * Resolves references to full FxTwitter statuses in original order. Already-cached statuses are
-     * reused; missing ones are fetched concurrently in small batches to stay polite with FxTwitter.
-     * Enrichment is serialised so two pages requesting the same topic at once (Popular and Latest
-     * preloads) share the cache instead of fetching the same status IDs twice.
+     * Resolves references to full statuses in original order. Cached statuses are reused; missing
+     * ones are fetched concurrently in small batches. In-flight requests are coalesced per status
+     * ID so two pages asking for the same topic share one request without serialising unrelated
+     * searches behind each other.
      */
-    private fun enrichStatuses(ids: List<String>, limit: Int): List<FxStatus> {
+    private fun enrichStatuses(ids: List<String>, limit: Int, allowVx: Boolean): List<FxStatus> {
         val ordered = ids.distinct().take(limit.coerceAtLeast(1))
         if (ordered.isEmpty()) return emptyList()
-        synchronized(fxEnrichLock) {
-            val missing = ordered.filter { cachedStatus(it) == null }
-            if (missing.isNotEmpty()) {
-                try {
-                    runBlocking {
-                        missing.chunked(FX_FETCH_BATCH).forEach { batch ->
-                            val fetched = coroutineScope {
-                                batch.map { id -> async(Dispatchers.IO) { fetchStatus(id) } }.awaitAll()
-                            }
-                            fetched.forEach { status -> if (status != null) rememberStatus(status) }
+        val missing = ordered.filter { cachedStatus(it) == null }
+        if (missing.isNotEmpty()) {
+            try {
+                runBlocking {
+                    missing.chunked(FX_FETCH_BATCH).forEach { batch ->
+                        val fetched = coroutineScope {
+                            batch.map { id -> async(Dispatchers.IO) { fetchStatusCoalesced(id, allowVx) } }.awaitAll()
                         }
+                        fetched.forEach { status -> if (status != null) rememberStatus(status) }
                     }
-                } catch (e: Exception) {
-                    Log.e(TAG, "enriquecimiento FxTwitter interrumpido: ${e.message}")
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "enriquecimiento FxTwitter interrumpido: ${e.message}")
             }
         }
         return ordered.mapNotNull { cachedStatus(it) }
+    }
+
+    /** Coalesces concurrent fetches of the same status ID across feeds. */
+    private suspend fun fetchStatusCoalesced(id: String, allowVx: Boolean): FxStatus? {
+        cachedStatus(id)?.let { return it }
+        val deferred: CompletableDeferred<FxStatus?>
+        val owner: Boolean
+        synchronized(fxInFlightLock) {
+            val existing = fxInFlight[id]
+            if (existing != null) {
+                deferred = existing
+                owner = false
+            } else {
+                val created = CompletableDeferred<FxStatus?>()
+                fxInFlight[id] = created
+                deferred = created
+                owner = true
+            }
+        }
+        if (!owner) return deferred.await()
+        val result = try {
+            fetchStatus(id, allowVx)
+        } catch (e: Exception) {
+            Log.w(TAG, "status $id: ${e.message}")
+            null
+        }
+        synchronized(fxInFlightLock) {
+            if (fxInFlight[id] === deferred) fxInFlight.remove(id)
+        }
+        deferred.complete(result)
+        return result
     }
 
     private fun guestToken(force: Boolean = false): String? {
@@ -1371,7 +1730,7 @@ class TwBox :
     private class SensitiveFilter :
         AnimeFilter.Select<String>(
             "Contenido sensible",
-            arrayOf("Ocultar", "Mostrar"),
+            arrayOf("Mostrar", "Ocultar"),
         )
 
     private data class XFilterState(
@@ -1497,14 +1856,21 @@ class TwBox :
         private const val CATALOG_MIN_TOPICS = 2
         private const val CATALOG_TOPIC_TRIES = 5
         private const val CATALOG_MIN_PAGE = 12
-        private const val DDG_ENRICH_PER_TOPIC = 14
-        private const val DDG_ENRICH_PER_CUSTOM_TOPIC = 26
-        private const val SEARCH_ENRICH_LIMIT = 36
+        private const val CATALOG_PER_TOPIC_TAKE = 12
+        private const val CATALOG_TOPIC_MIN_READY = 8
+        private const val CATALOG_TOPIC_PUMPS = 12
+        private const val CATALOG_FALLBACK_TRIES = 2
+        private const val CATALOG_DISCOVERY_CAP = 8
+        private const val CATALOG_ADULT_DISCOVERY_CAP = 28
         private const val SEARCH_PAGE_LIMIT = 24
-        private const val SEARCH_CACHE_SIZE = 16
-        private const val SEARCH_CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val SEARCH_MIN_PAGE_RESULTS = 8
+        private const val SEARCH_MAX_PUMPS_PER_PAGE = 14
+        private const val SEARCH_DISCOVERY_CAP = 40
+        private const val FEED_FETCH_BATCH = 16
+        private const val QUERY_FEED_CACHE_SIZE = 24
         private const val FX_FETCH_BATCH = 8
         private const val FX_MIN_REQUEST_INTERVAL_MS = 85L
+        private const val VX_MIN_REQUEST_INTERVAL_MS = 300L
         private const val MAX_EMPTY_PAGE_SKIPS = 3
         private const val MAX_QUERY = 400
         private const val MAX_TOPIC_LENGTH = 80
@@ -1519,7 +1885,7 @@ class TwBox :
         private const val SORT_LATEST = 1
         private const val LANG_ES = 1
         private const val LANG_EN = 2
-        private const val SENSITIVE_SHOW = 1
+        private const val SENSITIVE_HIDE = 1
 
         private const val KIND_MP4_H264 = 0
         private const val KIND_MP4_OTHER = 1
@@ -1532,7 +1898,7 @@ class TwBox :
         private const val PREF_INCLUDE_GIFS_KEY = "include_gifs"
         private const val PREF_INCLUDE_GIFS_DEFAULT = true
         private const val PREF_HIDE_SENSITIVE_KEY = "hide_sensitive"
-        private const val PREF_HIDE_SENSITIVE_DEFAULT = true
+        private const val PREF_HIDE_SENSITIVE_DEFAULT = false
         private const val PREF_HANDLE_IDS_KEY = "handle_ids"
 
         private const val DDG_LOCALE = "es-es"
@@ -1540,8 +1906,17 @@ class TwBox :
         private val SITE_X_REGEX = Regex("""site:x\.com/?""", RegexOption.IGNORE_CASE)
         private val DDG_VQD_REGEX = Regex("""vqd=["']?([\d-]+)""")
         private val FILTER_VIDEO_REGEX = Regex("""\bfilter:video\b""", RegexOption.IGNORE_CASE)
-        private val BING_FIRST_PAGES = intArrayOf(1, 41)
-        private const val BING_ENOUGH_IDS = 40
+        private val BING_FIRST_PAGES = intArrayOf(1, 11, 21, 31, 41)
+        private const val BING_SEARCH_TEMPLATES = 5
+        private val ADULT_TOKEN_SPLIT_REGEX = Regex("""[^a-z0-9+]+""")
+        private val ADULT_KEYWORDS = setOf(
+            "porno", "porn", "xxx", "sexo", "sexual", "erotico", "erotica", "erotic", "nsfw",
+            "hentai", "onlyfans", "adulto", "adultos", "adult", "pornografia", "18+", "+18",
+            "desnuda", "desnudas", "desnudo", "desnudos", "tetas", "orgia", "orgias",
+            "masturbacion", "squirt", "milf", "lesbiana", "lesbianas", "escort", "escorts",
+            "cachonda", "cachondas", "ninfomana", "puta", "putas", "zorra", "zorras", "xvideos",
+            "xnxx", "brazzers",
+        )
 
         private val PREF_WOEID_ENTRIES = arrayOf<CharSequence>(
             "España", "México", "Argentina", "Colombia", "Chile", "Perú", "Estados Unidos",
@@ -1612,13 +1987,17 @@ class TwBox :
 
         private val fxThrottleLock = Any()
         private var fxNextRequestAt = 0L
-        private val fxEnrichLock = Any()
+        private val fxInFlightLock = Any()
+        private val fxInFlight = HashMap<String, CompletableDeferred<FxStatus?>>()
+        private val vxThrottleLock = Any()
+        private var vxNextRequestAt = 0L
 
         private val trendsLock = Any()
         private val trendsCache = mutableMapOf<Int, Pair<Long, List<String>>>()
 
-        private val guestSearchCache = object : LinkedHashMap<String, Pair<Long, List<FxStatus>>>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<FxStatus>>>?): Boolean = size > SEARCH_CACHE_SIZE
+        private val queryFeedLock = Any()
+        private val queryFeedCache = object : LinkedHashMap<String, QueryFeed>(24, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, QueryFeed>?): Boolean = size > QUERY_FEED_CACHE_SIZE
         }
     }
 }

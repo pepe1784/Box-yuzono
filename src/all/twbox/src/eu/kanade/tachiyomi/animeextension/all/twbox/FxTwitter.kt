@@ -192,6 +192,143 @@ internal fun parseFxMediaPage(body: String): FxMediaPage? = runCatching {
     Log.w(TAG, "media JSON: ${it.message}")
 }.getOrNull()
 
+@Serializable
+internal data class VxStatus(
+    @SerialName("tweetID")
+    val tweetID: String = "",
+    val text: String = "",
+    @SerialName("user_name")
+    val userName: String? = null,
+    @SerialName("user_screen_name")
+    val userScreenName: String? = null,
+    @SerialName("user_profile_image_url")
+    val userProfileImageUrl: String? = null,
+    val likes: Long? = null,
+    val replies: Long? = null,
+    val retweets: Long? = null,
+    @SerialName("date_epoch")
+    val dateEpoch: Long? = null,
+    val lang: String? = null,
+    @SerialName("possibly_sensitive")
+    val possiblySensitive: Boolean? = null,
+    @SerialName("media_extended")
+    val mediaExtended: List<VxMedia> = emptyList(),
+)
+
+@Serializable
+internal data class VxMedia(
+    @SerialName("id_str")
+    val idStr: String = "",
+    val type: String = "",
+    val url: String? = null,
+    @SerialName("thumbnail_url")
+    val thumbnailUrl: String? = null,
+    @SerialName("duration_millis")
+    val durationMillis: Long? = null,
+    val size: VxSize? = null,
+)
+
+@Serializable
+internal data class VxSize(
+    val width: Int? = null,
+    val height: Int? = null,
+)
+
+/**
+ * Legacy vxTwitter JSON -> FxStatus. vxTwitter still returns media for many posts that FxTwitter
+ * v2 answers as 404 tombstone (typically adult/age-restricted videos), and its media_extended
+ * gives direct MP4 URLs. Responses that are HTML (rate-limit/error page) return null.
+ */
+internal fun parseVxStatusResponse(body: String, requestedId: String): FxStatus? = runCatching {
+    val trimmed = body.trimStart('\uFEFF').trim()
+    if (!trimmed.startsWith("{")) return@runCatching null
+    val parsed = fxJson.decodeFromString<VxStatus>(trimmed)
+    if (parsed.tweetID.isBlank() && parsed.userScreenName.isNullOrBlank() && parsed.mediaExtended.isEmpty()) {
+        return@runCatching null
+    }
+    val id = parsed.tweetID.ifBlank { requestedId }
+    if (id.isBlank()) return@runCatching null
+    val items = parsed.mediaExtended.mapNotNull { media ->
+        val type = when (media.type.lowercase()) {
+            "video" -> "video"
+            "gif" -> "gif"
+            "image", "photo" -> "photo"
+            else -> return@mapNotNull null
+        }
+        val rawUrl = media.url?.takeIf { it.isHttpUrl() }
+        val thumb = media.thumbnailUrl?.takeIf { it.isHttpUrl() }
+        val width = media.size?.width
+        val height = media.size?.height
+        if (type == "photo") {
+            val url = rawUrl ?: thumb ?: return@mapNotNull null
+            FxMediaItem(
+                type = "photo",
+                id = media.idStr,
+                url = url,
+                thumbnail_url = thumb,
+                width = width,
+                height = height,
+            )
+        } else {
+            val url = rawUrl ?: return@mapNotNull null
+            val container = when {
+                url.contains(".m3u8", ignoreCase = true) -> "m3u8"
+                url.contains(".mp4", ignoreCase = true) -> "mp4"
+                else -> null
+            }
+            FxMediaItem(
+                type = type,
+                id = media.idStr,
+                url = url,
+                thumbnail_url = thumb,
+                duration = media.durationMillis?.toDouble(),
+                width = width,
+                height = height,
+                formats = listOf(FxFormat(url = url, container = container, width = width, height = height)),
+            )
+        }
+    }
+    val videos = items.filter { it.type == "video" || it.type == "gif" }
+    val photos = items.filter { it.type == "photo" }
+    val handle = parsed.userScreenName?.trim().orEmpty()
+    FxStatus(
+        id = id,
+        url = "https://x.com/${handle.ifBlank { "i" }}/status/$id",
+        text = parsed.text,
+        author = FxAuthor(
+            screen_name = handle,
+            name = parsed.userName?.trim().orEmpty(),
+            avatar_url = parsed.userProfileImageUrl?.takeIf { it.isHttpUrl() },
+        ),
+        replies = parsed.replies,
+        reposts = parsed.retweets,
+        likes = parsed.likes,
+        created_timestamp = parsed.dateEpoch,
+        possibly_sensitive = parsed.possiblySensitive,
+        lang = parsed.lang,
+        media = if (items.isEmpty()) null else FxMedia(all = items, videos = videos, photos = photos),
+    )
+}.onFailure {
+    Log.w(TAG, "vxTwitter JSON: ${it.message}")
+}.getOrNull()
+
+/**
+ * r.jina.ai proxies the vxTwitter request and wraps its JSON in `data.content` (a string). This
+ * fallback is used when Cloudflare challenges the direct vxTwitter call from OkHttp.
+ */
+internal fun parseJinaVxStatusResponse(body: String, requestedId: String): FxStatus? = runCatching {
+    val trimmed = body.trimStart('\uFEFF').trim()
+    if (!trimmed.startsWith("{")) return@runCatching null
+    val root = fxJson.parseToJsonElement(trimmed) as? kotlinx.serialization.json.JsonObject
+        ?: return@runCatching null
+    val content = root.objectOrNull("data")?.stringOrNull("content")
+        ?: root.stringOrNull("content")
+        ?: return@runCatching null
+    parseVxStatusResponse(content, requestedId)
+}.onFailure {
+    Log.w(TAG, "Jina vx JSON: ${it.message}")
+}.getOrNull()
+
 /**
  * Answers the extension's own local markers (`twbox.local`) without touching the network. Guest
  * catalogue and search requests are built with these synthetic URLs; their parsers do the real
