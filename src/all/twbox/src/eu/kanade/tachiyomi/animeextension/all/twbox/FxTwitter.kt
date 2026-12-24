@@ -122,6 +122,7 @@ internal data class CachedPost(
     val genre: String = "",
     val searchText: String = "",
     val created: Long = 0L,
+    val likes: Long = 0L,
     val sensitive: Boolean = false,
     val hasVideo: Boolean = false,
     val hasGif: Boolean = false,
