@@ -1,194 +1,133 @@
 # TWbox — extensión de X/Twitter para ExtYomi (Aniyomi)
 
 Módulo: `src/all/twbox` · paquete `eu.kanade.tachiyomi.animeextension.all.twbox` · clase `.TwBox`
-· `extVersionCode = 2` · id de fuente `3371226858326243875` · `lang = all`.
+· `extVersionCode = 4` (v14.4) · id de fuente `3371226858326243875` · `lang = all`.
 
-Es una extensión **normal de vídeo** (`AnimeHttpSource` + `ConfigurableAnimeSource`), no una
-`CarouselAnimeSource`: se ve en Fuentes, Populares/Recientes, búsqueda, ficha, episodios, mpv y
-descargas, y ExtYomi la usa también en su Inicio (fila por fuente).
+Extensión **normal de vídeo** (`AnimeHttpSource` + `ConfigurableAnimeSource`), no `CarouselAnimeSource`.
 
-## 1. Qué resuelve y qué no
+## 1. Lo que importa saber
 
-| Pieza | Estado | Cómo |
+X bloquea a invitados la búsqueda y el catálogo general (SearchByRawQuery responde 404 a un guest).
+Por eso TWbox tiene dos modos:
+
+| | Con sesión de X | Sin sesión |
 | --- | --- | --- |
-| Catálogo (Populares / Recientes) | Sí | `GET /2/profile/id:<id>/media?count=100` de FxTwitter, una cuenta por página |
-| Separar vídeo de imagen | Sí | `media.videos` (vídeo + GIF) es reproducible; `media.photos` es solo imagen |
-| Reproducción | Sí | `GET /2/status/<id>` → URLs directas `video.twimg.com` (MP4 H.264 y HLS) |
-| Enlace de publicación o ID | Sí | va directo a `/2/status/<id>` |
-| Vídeos de una cuenta | Sí | `@usuario`, `x.com/usuario`, o un nombre conocido de la lista de cuentas |
-| Búsqueda de texto global de X | **No** | FxTwitter `/2/search` y `/2/search/users` están deshabilitados (HTTP 503) |
-| Texto libre en el buscador | Parcial | filtra por texto/autor entre los vídeos ya guardados en la caché del catálogo |
-| Fotos en la app | **No** | ExtYomi es una app de vídeo: una publicación solo de imágenes no tiene episodios |
+| Populares / Recientes | Tendencias de X (o temas propios) → `SearchByRawQuery` con `filter:video`, Top/Latest | Cuentas de respaldo (FxTwitter) + tarjeta «Inicia sesión en X» en la página 1 |
+| Búsqueda de texto | `SearchByRawQuery` real de X con filtros y cursor | Filtro local sobre la caché del catálogo (`twbox_catalog.json`) |
+| Enlace/ID de publicación | Ficha del post (vídeo, GIF, solo imágenes o sin medios) | Igual |
+| `@usuario` / enlace de perfil | Vídeos recientes de la cuenta (FxTwitter) | Igual |
+| Reproducción | FxTwitter `/2/status/<id>` → MP4 H.264 primero, HLS al final | Igual |
 
-No se usan cookies, sesión ni el módulo URL (`Module_Extension`): las URLs del CDN de X
-responden 206 sin sesión y `Video.headers` lleva UA + `Referer: https://x.com/`.
+La sesión se toma de las **cookies compartidas del WebView de ExtYomi** (`auth_token` + `ct0`) o de
+las cookies pegadas en Ajustes de la extensión → «Sesión de X (cookies)».
+Ruta fácil: abrir cualquier entrada → WebView → iniciar sesión en x.com → volver y actualizar la
+fuente. Si la app no comparte las cookies, copiar `auth_token` y `ct0` de x.com y pegarlas en ese
+ajuste. Las cookies solo se guardan en las preferencias locales y solo se envían a x.com.
 
-## 2. API pública usada (FxTwitter API v2, `https://api.fxtwitter.com`)
+## 2. API usada (medida el 24-dic-2026)
 
-Medido el 23-dic-2026 desde esta máquina y desde el emulador:
+### x-web Relay (`api.x.com/graphql/<opId>/<opName>`) — con sesión
 
-- `GET /2/profile/id:<userId>/media?count=100&cursor=…`
-  → `{code, results:[FxStatus…], cursor:{top,bottom}}`. Máximo `count=100` (200 da HTTP 400).
-  El página siguiente se pide con `cursor=<cursor.bottom>`.
-- `GET /2/status/<id>` → `{code, status:FxStatus, …}`. Incluye `media.{all,videos,photos}`,
-  `author`, `text`, `created_timestamp`, `likes`, `reposts`, `quotes`, `replies`, `views`,
-  `possibly_sensitive`.
-- `media.videos[]`: `{type:"video"|"gif", url, thumbnail_url, width, height, duration,
-  formats:[{url, container:"mp4"|"m3u8"|"webm", codec:"h264"|"hevc"|"vp9"|"av1", bitrate}]}`.
-- `media.photos[]`: `{type:"photo", url, width, height}`.
-- Un `video`/`gif` de `media.videos` siempre trae `formats` MP4 H.264 por resolución
-  (p. ej. 480x270, 640x360, 1280x720, 1920x1080; `bitrate` 288k…10M) más un `m3u8` con audio y
-  subtítulos aparte. Los MP4 progresivos ya llevan audio.
-- **Trampa medida:** `/2/profile/<handle>` (búsqueda por @) devuelve a veces `404 User not found`
-  de forma intermitente aunque la cuenta exista; `/2/profile/id:<id>/media` es estable. Por eso
-  las cuentas por defecto son ids numéricos, la extensión reintenta 404/429/5xx dos veces
-  (`FxRetryInterceptor`) y cachea `handle→id` en preferencias (`handle_ids`) para usar `id:` después.
-- **Trampa medida:** el borrador de la respuesta puede traer `media.sin videos` (foto) —
-  `videos` puede faltar—, así que `playableVideos` cae a `media.all` filtrando `video`/`gif`.
+- Operación **`SearchByRawQuery`**, id `b-1UNrJdZPl5U-Z7L1lUdw` (leída del bundle x-web actual).
+- URL: `https://api.x.com/graphql/b-1UNrJdZPl5U-Z7L1lUdw/SearchByRawQuery?variables=<JSON>`.
+- Variables: `rawQuery`, `product` (`Top`/`Latest`; también `Media`), `querySource: "typed_query"`,
+  `count: 20`, `cursor` (null o bottom), `withMediaGridTweet: false` y las 15 variables
+  `__relay_internal__pv__…relayprovider` que exige la operación (booleanas; `isloggedin=true`).
+- Cabeceras: `Authorization: Bearer <web bearer>`, cookies `auth_token` + `ct0`,
+  `x-csrf-token: <ct0>`, `x-twitter-active-user: yes`, `x-twitter-auth-type: OAuth2Session`,
+  `content-type: application/json`, UA Chrome, `Referer`/`Origin: https://x.com`.
+- Comprobado en emulador con cookies falsas: la petición sale y X responde **401** (no 404 como a
+  invitado), o sea la ruta y la cabecera de sesión llegan a X; con cookies válidas debe devolver 200.
+- Respuesta esperada: `data.search_by_raw_query.search_timeline.timeline.instructions` con
+  `entries[]/moduleItems[]` → `itemContent.tweet_results.result` (`rest_id`, `legacy.{full_text,
+  created_at, extended_entities.media, favorite_count, ...}`, `core.user_results.result.legacy`).
+  El parser (`XApi.kt`) además hace un recorrido recursivo de respaldo y extrae el cursor
+  `cursorType == "Bottom"`.
 
-## 3. Separación vídeo / imagen
+### Tendencias — disponible para invitados
 
-En `FxTwitter.kt`:
+- `POST https://api.x.com/1.1/guest/activate.json` → `guest_token`.
+- `GET https://api.x.com/1.1/trends/place.json?id=<WOEID>` con guest token devuelve
+  `[0].trends[].name`. Regiones en ajustes: España (23424950, por defecto), México (23424900),
+  Argentina (23424747), Colombia (23424787), Chile (23424782), Perú (23424919), EE. UU. (23424977),
+  Venezuela (23424992), Ecuador (23424801), Uruguay (23424880), Mundial (1). Medido: todas 200.
+- Si falla: `api.fxtwitter.com/2/trends` y, si no, lista de temas de respaldo.
 
-- `FxStatus.playableVideos`: `media.videos` (o `media.all` con `type` `video`/`gif` si falta),
-  descartando `photo` y URLs no `http(s)`. Un GIF de X es un MP4 corto y cuenta como vídeo.
-- `FxStatus.photos`: `media.photos` (o `media.all` con `type == "photo"`), solo imágenes.
-- `isCatalogCandidate` (en `TwBox.kt`): exige `playableVideos.isNotEmpty()`; con
-  «Incluir GIFs» desactivado exige al menos un `type == "video"`; con «Ocultar contenido
-  sensible» descarta `possibly_sensitive == true`.
-- Una publicación **solo de imágenes** nunca entra en Populares, Recientes, `@cuenta` ni en la
-  caché de búsqueda local. Si se pega su enlace/ID en el buscador se devuelve una ficha
-  informativa: género «Solo imágenes», miniatura = primera foto, descripción con las URLs de las
-  imágenes y «esta extensión es de vídeo y no las reproduce», **0 episodios**.
-- Una publicación **sin medios** se muestra igual como ficha «Sin medios», 0 episodios.
-- Una publicación mixta (vídeo + fotos) se reproduce como vídeo y la descripción lo indica.
-- Varios vídeos en una misma publicación → un episodio por vídeo (`#v0`, `#v1`, …).
+### FxTwitter API v2 (público, sin sesión)
 
-## 4. Catálogo
+- `GET /2/profile/id:<id>/media?count=100&cursor=…` — cuentas de respaldo y `@usuario`.
+  `count` máx. 100. Handle por nombre falla a veces (404 intermitente): se usan ids numéricos y
+  caché `handle→id` en preferencias.
+- `GET /2/status/<id>` — ficha y formatos: `media.videos` (vídeo/GIF) frente a `media.photos`.
+  MP4 H.264 por bitrate → otros MP4 → HLS `m3u8`. Los MP4 progresivos llevan audio.
+- `media.videos` = reproducible; `media.photos` = solo imagen. Las publicaciones solo de imágenes
+  no entran al catálogo; enlazadas directamente dan una ficha «Solo imágenes» con URLs y 0 episodios.
+- `Video(url, etiqueta, url, mediaHeaders)` con UA Chrome + `Referer: https://x.com/`.
 
-- `DEFAULT_ACCOUNTS` (28 cuentas, en `TwBox.kt`): Ciencia (NASA, SpaceX, NatGeo, NASARoman,
-  NASA_es, ESA), Noticias (BBCNews, Reuters, AP, CNN), España (rtve, laSextaTV, antena3com, 20m,
-  abc_es), Deportes (ESPN, NFL, realmadrid), Cine/anime (MarvelStudios, Netflix, warnerbros,
-  Disney, Crunchyroll, PrimeVideo) y Variado (Rainmaker1973, Discovery, billboard, X).
-- **Una página = una cuenta**: `Populares` ordena los vídeos de esa cuenta por
-  likes + 3·reposts + 2·citas + vistas/50; `Recientes` los ordena por fecha. Se muestran hasta 30
-  por página (`FEED_PAGE_LIMIT`). Si la cuenta no tiene ningún vídeo en sus últimos 100 medios
-  (p. ej. solo fotos), se salta a la siguiente (hasta 3) y se recuerda el índice en preferencias.
-- El usuario edita la lista en Ajustes de la extensión: una cuenta por línea, `id:12345`
-  (recomendado), `@usuario`, `usuario`, o URL de perfil; `#` es comentario; vacío = lista por
-  defecto; máximo 120.
-- El índice de la página siguiente se guarda en preferencias con la huella de la lista
-  (`feed_<modo>_<hash>_<página>`), así ExtYomi puede pedir páginas sueltas (su Inicio pide p3/p4)
-  y nada depende de que se conserve la instancia de la fuente.
+## 3. Catálogo y búsqueda
 
-## 5. Búsqueda (`searchAnimeRequest` → `searchAnimeParse`)
+- **Con sesión · Populares/Recientes**: cada página usa un tema: los `Temas del catálogo` si hay,
+  o las tendencias de la región. Consulta = `<tema> filter:video` (`@usuario` → `from:usuario
+  filter:video`); Populares usa `product=Top` y Recientes `Latest`. Si un tema no da vídeos se
+  prueban hasta 4 temas. El índice de tema para la página siguiente se guarda en preferencias.
+- **Filtros de búsqueda** (`getFilterList`, visibles en la hoja «Filter» de ExtYomi):
+  - Contenido: «Vídeos y GIFs», «Solo vídeos», «Solo GIFs» (filtro local sobre el tipo real).
+  - Orden: «Populares» (`Top`, orden por interacciones) o «Recientes» (`Latest`, fecha).
+  - Fecha: cualquier fecha, 24 h, semana, mes, 3 meses, año → `since:YYYY-MM-DD` + filtro local.
+  - Idioma: cualquiera, español (`lang:es`), inglés (`lang:en`).
+  - Contenido sensible: ocultar o mostrar (`possibly_sensitive`).
+- **Búsqueda con sesión**: texto + `filter:video` + operadores de los filtros →
+  `SearchByRawQuery`; paginación por cursor guardada por hash de consulta/página en preferencias
+  (`xcur_<hash>_<página>`); si una página trae solo fotos avanza hasta 2 páginas más. Resultados
+  ordenados por interacciones (Populares) o fecha (Recientes).
+- **Sin sesión**: @cuenta/perfil y enlaces/IDs siguen igual; texto = filtro local sobre la caché
+  (máx. 120 posts en `cacheDir/twbox_catalog.json`, con texto, autor, fecha, likes, tipo de medio
+  y sensible). Si la lista de cuentas de respaldo está vacía (o solo comentarios `#`) se muestra
+  la tarjeta «Inicia sesión en X» en vez de volver silenciosamente a la lista por defecto.
+- **Cuentas de respaldo**: campo aparte, solo se usa sin sesión. Una por línea `id:12345`
+  (recomendado), `@usuario` o URL de perfil; `#` comenta la línea; guardar vacío = sin cuentas
+  (tarjeta de login). Cambiar esta lista sí cambia el catálogo de invitado (verificado: dejar solo
+  `id:759251` mostró solo vídeos de CNN).
+- **Temas del catálogo (con sesión)**: campo aparte; una línea por tema (`#etiqueta`, texto libre
+  o `@usuario`); vacío = tendencias de X; `//` comenta la línea.
 
-1. **Enlace de estado o ID numérico** (`x.com/usuario/status/<id>`, `/i/status/<id>`,
-   `twitter.com`, `fxtwitter`, `vxtwitter`, `fixupx`, `fixvx`, `/statuses/`, o solo dígitos):
-   petición a `/2/status/<id>`; devuelve la ficha (vídeo, GIF, solo imágenes o sin medios).
-2. **`@usuario` o URL de perfil** (`x.com/usuario`, `/media`, `/with_replies`): lista los vídeos
-   recientes de esa cuenta con paginación real por cursor (`cursor_<handle>_<página>` en
-   preferencias). Si la primera página es solo fotos, avanza hasta 3 páginas más buscando vídeos.
-   El `handle→id` se guarda al primer resultado.
-3. **Palabra suelta que coincide con una cuenta conocida** (por defecto o cacheada): igual que 2.
-   Una palabra desconocida **no** prueba a resolverla como handle (evita convertirse en un 404).
-4. **Texto libre (`#etiqueta`, varias palabras)**: filtra por todos los términos (AND, sin
-   distinguir mayúsculas) sobre `texto + nombre + @handle` de los vídeos guardados en la caché
-   del catálogo. Sin coincidencias devuelve lista vacía (nada de fichas «Aviso»: el Inicio de
-   ExtYomi llama a `search` con títulos de AniList y esas fichas aparecerían como resultados
-   falsos). La petición de esta búsqueda es `https://twbox.local/search`, contestada por
-   `TwboxLocalInterceptor` sin tocar la red.
+## 4. Caché y persistencia
 
-> Nota: `/2/search` de FxTwitter responde 503 («Search posts: unavailable»). No hay búsqueda
-> global de texto sin sesión; para eso hay que usar x.com/search en el navegador.
+- `SharedPreferences` de la fuente: `x_cookies`, `catalog_topics`, `trends_region`,
+  `preferred_accounts`, `include_gifs`, `hide_sensitive`, `handle_ids`, `xcur_*`, `cursor_*`,
+  `feed_*`, `xfeed_*`.
+- `cacheDir/twbox_catalog.json`: índice compacto de hasta 120 `CachedPost` (`likes` incluido) para
+  la búsqueda local; sobrevive reinicios/recreación de instancia.
+- `companion`: caché LRU de estados (600), posts cargados, resultados de búsqueda X (90 s),
+  tendencias (10 min) y guest token (3 h).
 
-## 6. Caché y persistencia (por qué no basta un campo en la clase)
+## 5. Ajustes
 
-ExtYomi puede recrear la instancia de la fuente (y su classloader) entre llamadas; se comprobó
-que un caché en memoria de instancia se perdía. Todo lo que debe sobrevivir vive en
-`SharedPreferences` de la fuente o en un archivo:
+1. **Sesión de X (cookies)** — `auth_token` + `ct0` (WebView compartido o pegado).
+2. **Temas del catálogo (con sesión)** — vacío = tendencias.
+3. **Región de tendencias** — WOEID.
+4. **Cuentas de respaldo (solo sin sesión)** — ids/handles; vacío = tarjeta de login.
+5. **Incluir GIFs en Populares/Recientes**.
+6. **Ocultar contenido sensible en Populares/Recientes**.
 
-- `handle_ids`: líneas `handle=id`.
-- `cursor_<handle>_<página>`: `cursor.bottom` de FxTwitter para la página siguiente.
-- `feed_<modo>_<hash>_<página>`: índice de cuenta de la página siguiente.
-- `cacheDir/twbox_catalog.json`: índice compacto de hasta 120 `CachedPost` (id, url, título, autor,
-  miniatura, descripción ya formateada, género, `searchText`, fecha, `sensitive`, `hasVideo`,
-  `hasGif`). Se escribe al parsear catálogo/perfil/estado y se lee al buscar texto. Verificado
-  tras forzar parada y reinstalar el APK: «caché del catálogo cargada desde disco: 120
-  publicaciones».
-- En el `companion object` quedan `statusCache` (LRU de 600 `FxStatus` para episodios/detalles) y
-  el `postCache` cargado; si el classloader se recrea, se recarga del archivo.
+## 6. Verificación 14.3/14.4 (ExtYomi 0.4.16 x86_64)
 
-## 7. Reproducción y episodios
+- Instalada y confiada; Ajustes muestra los 6 apartados; hoja de filtros muestra los 5 selectores.
+- Invitado: catálogo FxTwitter, búsqueda local (`starship`), reproducción ya verificada en 14.1.
+- Cambio de cuentas de respaldo a `id:759251` → `feed invitado ... cuenta #0 id:759251`, solo CNN.
+- Cookies falsas `auth_token=abc; ct0=def` → sesión detectada, tendencias de España cargadas
+  (`Congreso`, `Clint Eastwood`, …), `SearchByRawQuery` devolvió 401 en los 4 temas y la app mostró
+  error/Reintentar sin caerse.
+- **Pendiente de prueba real**: respuesta 200 de `SearchByRawQuery` con cookies válidas de una
+  cuenta de X (no había sesión válida en el emulador). Si el formato nuevo difiere, revisar logcat
+  con etiqueta `TWbox` (`SearchByRawQuery errors/JSON`).
 
-- `getEpisodeList(anime)`: lee el id del estado; usa `statusCache` o pide `/2/status/<id>`.
-  Un `SEpisode` por vídeo/GIF con `url = https://x.com/<handle>/status/<id>#v<índice>`,
-  `name = "Vídeo · @handle"` / `"GIF · @handle"` (con número si hay varios). El nombre lleva el
-  autor para que el saneador de la app no lo deje vacío si el tuit se titula literalmente
-  «Vídeo» (trampa conocida de INbox/ONbox). `date_upload` = timestamp × 1000, `scanlator` = nombre.
-  Publicación solo de imágenes → lista vacía (0 episodios).
-- `videoListRequest` → `/2/status/<id>` (el índice del vídeo va en cabecera `X-TWBOX-VIDEO-INDEX`).
-- `videoListParse` → `buildVideoList`: junta `formats` y `url`; ordena
-  MP4 H.264 (0) → MP4 otro códec (1) → HLS `m3u8` (2) → resto (3), y por bitrate descendente.
-  Etiqueta con el lado corto de la resolución (`1080p`, `720p`, `360p`, `270p`; GIF si es GIF);
-  añade `· HEVC/AV1/VP9` si no es H.264; `HLS (adaptativo)` para m3u8.
-  Construye `Video(url, etiqueta, url, mediaHeaders)` con el constructor clásico de la lib 14
-  (`eu.kanade.tachiyomi.animesource.model.Video` de la API compilada solo tiene `url`, `quality`,
-  `videoUrl`, `headers`, `subtitleTracks`, `audioTracks`).
-- `mediaHeaders`: UA de Chrome + `Referer: https://x.com/` + `Accept: */*` para mpv y ffmpeg.
+## 7. Riesgos
 
-## 8. Ajustes de la extensión
-
-- **Cuentas del catálogo** (`EditTextPreference` multilínea): lista de cuentas; el resumen y el
-  mensaje del diálogo explican la sintaxis y las limitaciones de búsqueda.
-- **Incluir GIFs** (por defecto sí).
-- **Ocultar contenido sensible** (por defecto sí; afecta catálogo, perfiles y búsqueda local).
-- `getFilterList()` vacío; `getContentFormats()` devuelve `["MOVIE"]` (hook opcional de ExtYomi
-  para sus filas de formato en Inicio).
-
-## 9. Verificación hecha (ExtYomi 0.4.16 x86_64, emulador Android 17/API 37)
-
-- Instalada y marcada como confiable desde Browse → Anime Extensions.
-- Fuente listada en Browse → Anime Sources; Populares carga NASA (p1) y SpaceX (p2) con
-  miniaturas, títulos, paginación y `hasNext=true`.
-- Ficha: título, `@NASA`, miniatura, descripción con estadísticas y enlace, 1 episodio
-  «Vídeo · @NASA»; **Start reproduce con mpv** (fotograma visible, 00:36).
-- Enlace/ID de solo imágenes (`2135500652348375153`): ficha «Solo imágenes», URL de la imagen,
-  «0 episodes».
-- Enlace/ID de GIF (`2131513609939272163`): ficha «GIF», 1 episodio «GIF · @NASA», reproduce.
-- `@SpaceX` y `@NBA` (handle no incluido en la lista por defecto): decenas de vídeos, página 2 con
-  cursor (`cursor=true`) y sin repetir la página 1.
-- Texto libre `starship`: 21 resultados de 87/120 en caché; `gatos`: lista vacía.
-- Inicio de ExtYomi: fila «TWbox (Multi)» con vídeos; las consultas de recomendaciones llaman a
-  `search` y no gastan red ni generan fichas falsas.
-- Caché cargada desde disco tras `force-stop` + reinstalación (`twbox_catalog.json`).
-
-## 10. Compilar y publicar
-
-```powershell
-$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
-$env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sdk"
-.\gradlew.bat :src:all:twbox:spotlessApply :src:all:twbox:assembleRelease --console=plain
-```
-
-APK local: `src/all/twbox/build/outputs/apk/release/aniyomi-all.twbox-v14.1-release.apk` (firmado
-con la clave debug si no hay `signingkey.jks`; en CI lo firma el keystore del repo).
-
-`settings.gradle.kts` ya carga `loadIndividualExtension("all", "twbox")` y
-`.github/workflows/build.yml` copia el módulo, lo compila y lo añade al `index.min.json` con
-id `3371226858326243875`. **Subir `extVersionCode` en cada push** que publique cambios. El push a
-`master` dispara el workflow; comprobar `origin/repo` → `index.min.json` y
-`repo/apk/aniyomi-all.twbox-v14.X-release.apk`.
-
-## 11. Riesgos y límites
-
-- Depende de un servicio de terceros (FxTwitter) y de la API pública de X: si cambian campos o
-  cierran endpoints, el parser (`ignoreUnknownKeys`, valores por defecto) devolverá vacío o
-  lanzará un error legible; habrá que ajustar `FxStatus`/`FxMedia*`.
-- Límite de FxTwitter: 1000 peticiones/min por IP. El catálogo gasta 1 por página (más saltos) y
-  la búsqueda de texto 0; la búsqueda por `@cuenta` gasta 1 por página y salto.
-- `handle→id` solo se resuelve la primera vez; si FxTwitter falla en ese primer intento, el
-  usuario ve un error HTTP y puede reintentar; la lista por defecto no depende de handles.
-- Los MP4 de X son H.264 en su mayoría; se ordenan primero y HLS queda como último recurso.
-- Solo contenido público y para uso personal; sin saltarse inicios de sesión ni DRM; no se
-  redistribuye contenido. La caché local guarda metadatos públicos y URLs, nada de credenciales.
+- `SearchByRawQuery` y su id son de x-web (pueden cambiar); el parser tolera campos extra y hace
+  recorrido recursivo, pero un cambio de operación requiere actualizar el id/constantes en `XApi.kt`.
+- X puede exigir `x-client-transaction-id` en algunas cuentas/operaciones: si con sesión válida se
+  ve HTTP 404 en `SearchByRawQuery`, sería eso (no se ha portado el generador xclid).
+- FxTwitter es un servicio de terceros; límite 1000 req/min por IP.
+- Solo contenido público y para uso personal; no se saltan logins ni DRM; no se redistribuye
+  contenido. Las cookies quedan solo en las preferencias locales de la fuente.

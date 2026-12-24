@@ -280,6 +280,8 @@ class TwBox :
         val entries = entriesFor(statuses, mode, includeGifs, hideSensitive)
             .take(FEED_PAGE_LIMIT)
             .map { animeFromStatus(it) }
+            .toMutableList()
+        if (page == 1) entries.add(0, loginHelperAnime())
         Log.d(
             TAG,
             "feed invitado $mode p$page: cuenta #$lastIndex, ${first.results.size} con medios, " +
