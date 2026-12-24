@@ -1,133 +1,196 @@
 # TWbox — extensión de X/Twitter para ExtYomi (Aniyomi)
 
 Módulo: `src/all/twbox` · paquete `eu.kanade.tachiyomi.animeextension.all.twbox` · clase `.TwBox`
-· `extVersionCode = 4` (v14.4) · id de fuente `3371226858326243875` · `lang = all`.
+· `extVersionCode = 5` (v14.5) · id de fuente `3371226858326243875` · `lang = all`.
 
 Extensión **normal de vídeo** (`AnimeHttpSource` + `ConfigurableAnimeSource`), no `CarouselAnimeSource`.
 
-## 1. Lo que importa saber
+## 1. Lo esencial
 
-X bloquea a invitados la búsqueda y el catálogo general (SearchByRawQuery responde 404 a un guest).
-Por eso TWbox tiene dos modos:
+**No necesita cuenta de X, ni login, ni cookies, ni WebView.** Funciona en invitado:
 
-| | Con sesión de X | Sin sesión |
-| --- | --- | --- |
-| Populares / Recientes | Tendencias de X (o temas propios) → `SearchByRawQuery` con `filter:video`, Top/Latest | Cuentas de respaldo (FxTwitter) + tarjeta «Inicia sesión en X» en la página 1 |
-| Búsqueda de texto | `SearchByRawQuery` real de X con filtros y cursor | Filtro local sobre la caché del catálogo (`twbox_catalog.json`) |
-| Enlace/ID de publicación | Ficha del post (vídeo, GIF, solo imágenes o sin medios) | Igual |
-| `@usuario` / enlace de perfil | Vídeos recientes de la cuenta (FxTwitter) | Igual |
-| Reproducción | FxTwitter `/2/status/<id>` → MP4 H.264 primero, HLS al final | Igual |
+| Uso | Cómo funciona |
+| --- | --- |
+| Populares / Recientes | Tendencias actuales de X por región (o «Temas del catálogo») → búsqueda de vídeos de Yahoo con `site:x.com <tema> video` → ficha real de cada post con FxTwitter `/2/status/<id>` |
+| Búsqueda de texto | Misma búsqueda de Yahoo con `site:x.com <texto> video` → prefiltro por título/descripción → FxTwitter → relevancia local → filtros |
+| Enlace/ID de publicación | Ficha de FxTwitter `/2/status/<id>` (vídeo/GIF, imágenes aparte o sin medios) |
+| `@usuario` o enlace de perfil | FxTwitter `/2/profile/<handle\|id:...>/media?count=100` con cursor |
+| Reproducción | FxTwitter `media.videos`: MP4 H.264 primero, otros MP4, HLS `m3u8` al final |
 
-La sesión se toma de las **cookies compartidas del WebView de ExtYomi** (`auth_token` + `ct0`) o de
-las cookies pegadas en Ajustes de la extensión → «Sesión de X (cookies)».
-Ruta fácil: abrir cualquier entrada → WebView → iniciar sesión en x.com → volver y actualizar la
-fuente. Si la app no comparte las cookies, copiar `auth_token` y `ct0` de x.com y pegarlas en ese
-ajuste. Las cookies solo se guardan en las preferencias locales y solo se envían a x.com.
+No se lee ni se envía ninguna cookie de X. En instalaciones que vengan de 14.3/14.4, los ajustes
+antiguos «Sesión de X (cookies)» y «Cuentas de respaldo» quedan en preferencias pero **ya no se usan**
+ni aparecen en Ajustes.
 
-## 2. API usada (medida el 24-dic-2026)
+## 2. Descubrimiento y API (medido el 24-dic-2026)
 
-### x-web Relay (`api.x.com/graphql/<opId>/<opName>`) — con sesión
+### Búsqueda de vídeos de Yahoo — motor principal
 
-- Operación **`SearchByRawQuery`**, id `b-1UNrJdZPl5U-Z7L1lUdw` (leída del bundle x-web actual).
-- URL: `https://api.x.com/graphql/b-1UNrJdZPl5U-Z7L1lUdw/SearchByRawQuery?variables=<JSON>`.
-- Variables: `rawQuery`, `product` (`Top`/`Latest`; también `Media`), `querySource: "typed_query"`,
-  `count: 20`, `cursor` (null o bottom), `withMediaGridTweet: false` y las 15 variables
-  `__relay_internal__pv__…relayprovider` que exige la operación (booleanas; `isloggedin=true`).
-- Cabeceras: `Authorization: Bearer <web bearer>`, cookies `auth_token` + `ct0`,
-  `x-csrf-token: <ct0>`, `x-twitter-active-user: yes`, `x-twitter-auth-type: OAuth2Session`,
-  `content-type: application/json`, UA Chrome, `Referer`/`Origin: https://x.com`.
-- Comprobado en emulador con cookies falsas: la petición sale y X responde **401** (no 404 como a
-  invitado), o sea la ruta y la cabecera de sesión llegan a X; con cookies válidas debe devolver 200.
-- Respuesta esperada: `data.search_by_raw_query.search_timeline.timeline.instructions` con
-  `entries[]/moduleItems[]` → `itemContent.tweet_results.result` (`rest_id`, `legacy.{full_text,
-  created_at, extended_entities.media, favorite_count, ...}`, `core.user_results.result.legacy`).
-  El parser (`XApi.kt`) además hace un recorrido recursivo de respaldo y extrae el cursor
-  `cursorType == "Bottom"`.
+- `GET https://video.search.yahoo.com/search?p=site%3Ax.com+<consulta>+video&b=1`
+  (página de ~400–430 KB con ~60 resultados de X; `b` es el desplazamiento 1-based).
+- Cada tarjeta es un `<li ... id="resitem-N">`; la URL de X va dentro de un redirect
+  `RU=https%3a%2f%2fx.com%2f...` y la tarjeta trae título + descripción del post.
+  El parser (`XApi.kt`, `parseYahooVideoResults`) extrae ID, usuario, título y descripción.
+- Es la misma fuente que usa la búsqueda de vídeos de DuckDuckGo/Yahoo (índice tipo Bing), pero
+  Yahoo no exige token `vqd` y responde HTML directo.
+- A veces devuelve HTTP 500 transitorio → se reintenta hasta 3 veces (350/700 ms).
+- Una consulta sin resultados (p. ej. una tendencia rara) devuelve página válida con 0 tarjetas de X.
 
-### Tendencias — disponible para invitados
+### Respaldos de descubrimiento
 
-- `POST https://api.x.com/1.1/guest/activate.json` → `guest_token`.
-- `GET https://api.x.com/1.1/trends/place.json?id=<WOEID>` con guest token devuelve
-  `[0].trends[].name`. Regiones en ajustes: España (23424950, por defecto), México (23424900),
-  Argentina (23424747), Colombia (23424787), Chile (23424782), Perú (23424919), EE. UU. (23424977),
-  Venezuela (23424992), Ecuador (23424801), Uruguay (23424880), Mundial (1). Medido: todas 200.
-- Si falla: `api.fxtwitter.com/2/trends` y, si no, lista de temas de respaldo.
+1. **DuckDuckGo vídeos**:
+   `GET https://duckduckgo.com/?q=...&iax=videos&ia=videos&kl=es-es` → `vqd` en el HTML →
+   `GET https://duckduckgo.com/v.js?l=es-es&o=json&q=...&vqd=...&f=,,,&p=1` → JSON `results[]` con
+   `content` (URL x.com), `title`, `description`, `images`.
+   Puede devolver la portada (sin `vqd`) o 403 si limita la IP; por eso es respaldo.
+2. **Bing vídeos**:
+   `GET https://www.bing.com/videos/search?q=x.com+<consulta>+filter:video&first=1|41&count=35&FORM=HDRSC2`.
+   Se normalizan `&quot;`, `\/`, `%2f`, `%3a` y se buscan URLs `x.com/<usuario>/status/<id>` en `murl`.
 
-### FxTwitter API v2 (público, sin sesión)
+### Tendencias — invitado de X
 
-- `GET /2/profile/id:<id>/media?count=100&cursor=…` — cuentas de respaldo y `@usuario`.
-  `count` máx. 100. Handle por nombre falla a veces (404 intermitente): se usan ids numéricos y
-  caché `handle→id` en preferencias.
-- `GET /2/status/<id>` — ficha y formatos: `media.videos` (vídeo/GIF) frente a `media.photos`.
-  MP4 H.264 por bitrate → otros MP4 → HLS `m3u8`. Los MP4 progresivos llevan audio.
-- `media.videos` = reproducible; `media.photos` = solo imagen. Las publicaciones solo de imágenes
-  no entran al catálogo; enlazadas directamente dan una ficha «Solo imágenes» con URLs y 0 episodios.
-- `Video(url, etiqueta, url, mediaHeaders)` con UA Chrome + `Referer: https://x.com/`.
+- `POST https://api.x.com/1.1/guest/activate.json` (`Authorization: Bearer <web bearer>`) → `guest_token`.
+- `GET https://api.x.com/1.1/trends/place.json?id=<WOEID>` con `x-guest-token` → `[0].trends[].name`.
+- Regiones: España (23424950, por defecto), México (23424900), Argentina (23424747), Colombia
+  (23424787), Chile (23424782), Perú (23424919), EE. UU. (23424977), Venezuela (23424992),
+  Ecuador (23424801), Uruguay (23424880), Mundial (1). Todas respondieron 200 en invitado.
+- Respaldo: `api.fxtwitter.com/2/trends` (devolvió lista vacía en la medición) y `FALLBACK_TOPICS`.
+
+### FxTwitter (público, sin cuenta)
+
+- `GET https://api.fxtwitter.com/2/status/<id>` — ficha completa: `text`, `author` (nombre, handle,
+  seguidores), `likes`, `reposts`, `quotes`, `replies`, `views`, `lang`, `created_timestamp`,
+  `possibly_sensitive`, `media.videos` (incluye `type: video|gif`, formatos y URLs) y `media.photos`.
+- `GET https://api.fxtwitter.com/2/profile/<handle o id:123>/media?count=100&cursor=...` — página de
+  medios del perfil (100 por página; cursor `bottom`).
+- Límite documentado: **1000 peticiones/minuto (≈16,7/s) por IP**. TWbox espacia las peticiones
+  **85 ms entre inicios (≈11,7/s)** con `paceFxRequest()` y reintenta 429/5xx respetando `Retry-After`.
+- `media.videos` = reproducible; `media.photos` = solo imagen. Los posts solo de imágenes no entran
+  al catálogo; enlazados directamente dan ficha «Solo imágenes» con 0 episodios.
+- El cliente OkHttp propio de TWbox **no** usa el interceptor de Cloudflare/WebView de la app: una
+  respuesta 403/429 de FxTwitter falla rápido (se registra y se salta) sin abrir prompts.
 
 ## 3. Catálogo y búsqueda
 
-- **Con sesión · Populares/Recientes**: cada página usa un tema: los `Temas del catálogo` si hay,
-  o las tendencias de la región. Consulta = `<tema> filter:video` (`@usuario` → `from:usuario
-  filter:video`); Populares usa `product=Top` y Recientes `Latest`. Si un tema no da vídeos se
-  prueban hasta 4 temas. El índice de tema para la página siguiente se guarda en preferencias.
-- **Filtros de búsqueda** (`getFilterList`, visibles en la hoja «Filter» de ExtYomi):
-  - Contenido: «Vídeos y GIFs», «Solo vídeos», «Solo GIFs» (filtro local sobre el tipo real).
-  - Orden: «Populares» (`Top`, orden por interacciones) o «Recientes» (`Latest`, fecha).
-  - Fecha: cualquier fecha, 24 h, semana, mes, 3 meses, año → `since:YYYY-MM-DD` + filtro local.
-  - Idioma: cualquiera, español (`lang:es`), inglés (`lang:en`).
-  - Contenido sensible: ocultar o mostrar (`possibly_sensitive`).
-- **Búsqueda con sesión**: texto + `filter:video` + operadores de los filtros →
-  `SearchByRawQuery`; paginación por cursor guardada por hash de consulta/página en preferencias
-  (`xcur_<hash>_<página>`); si una página trae solo fotos avanza hasta 2 páginas más. Resultados
-  ordenados por interacciones (Populares) o fecha (Recientes).
-- **Sin sesión**: @cuenta/perfil y enlaces/IDs siguen igual; texto = filtro local sobre la caché
-  (máx. 120 posts en `cacheDir/twbox_catalog.json`, con texto, autor, fecha, likes, tipo de medio
-  y sensible). Si la lista de cuentas de respaldo está vacía (o solo comentarios `#`) se muestra
-  la tarjeta «Inicia sesión en X» en vez de volver silenciosamente a la lista por defecto.
-- **Cuentas de respaldo**: campo aparte, solo se usa sin sesión. Una por línea `id:12345`
-  (recomendado), `@usuario` o URL de perfil; `#` comenta la línea; guardar vacío = sin cuentas
-  (tarjeta de login). Cambiar esta lista sí cambia el catálogo de invitado (verificado: dejar solo
-  `id:759251` mostró solo vídeos de CNN).
-- **Temas del catálogo (con sesión)**: campo aparte; una línea por tema (`#etiqueta`, texto libre
-  o `@usuario`); vacío = tendencias de X; `//` comenta la línea.
+### Populares / Recientes
 
-## 4. Caché y persistencia
+- Temas: `Temas del catálogo` si el usuario escribió alguno; si está vacío, tendencias actuales de X
+  según la región. Las líneas `//` se ignoran. En temas personalizados, `@cuenta` se convierte en
+  `from:cuenta` para Yahoo (probado: `site:x.com from:NASA video` devuelve 60 posts de X).
+- Cada página mezcla **2 temas** (mínimo 2, hasta 5 intentos si un tema no da vídeos):
+  - Con tendencias: 14 candidatos FxTwitter por tema, tope 24 vídeos por página; si un tema no
+    aporta nada se pasa al siguiente. El índice del próximo tema se guarda por modo y hash de temas
+    (`xfeed_<modo>_<hash>_<página>`); con listas largas (>4 temas) puede dar la vuelta y continuar.
+  - Con temas personalizados (≤4): 26 candidatos FxTwitter por tema, se agotan los temas una sola
+    vez y `hasNext` pasa a `false` (no repite páginas idénticas en bucle).
+- Cada candidato se resuelve con FxTwitter y se filtra: sin vídeo/GIF → fuera; sensible según ajuste;
+  GIF según ajuste. Se ordena por popularidad (`likes + 3·reposts + 2·citas + vistas/50`) en
+  Populares y por fecha en Recientes.
+- Ejemplo de log real (frío, 2 temas): `tema 'Congreso': 60 refs, 14 fichas, 14 con vídeo` →
+  `catálogo popular p1: 24 vídeos (24 candidatos) de [Congreso | Feliz Nochebuena]; siguiente=2, más=true`.
 
-- `SharedPreferences` de la fuente: `x_cookies`, `catalog_topics`, `trends_region`,
-  `preferred_accounts`, `include_gifs`, `hide_sensitive`, `handle_ids`, `xcur_*`, `cursor_*`,
-  `feed_*`, `xfeed_*`.
-- `cacheDir/twbox_catalog.json`: índice compacto de hasta 120 `CachedPost` (`likes` incluido) para
-  la búsqueda local; sobrevive reinicios/recreación de instancia.
-- `companion`: caché LRU de estados (600), posts cargados, resultados de búsqueda X (90 s),
-  tendencias (10 min) y guest token (3 h).
+### Búsqueda de texto
 
-## 5. Ajustes
+1. `discoverVideoRefs(texto)` → Yahoo (`site:x.com <texto> video`); si falla/vacío → DuckDuckGo → Bing.
+2. `prefilterRefs`: usa título+descripción de Yahoo para descartar candidatos que no mencionan la
+   consulta (normaliza acentos, `#`, plurales simples). Los candidatos sin metadatos se conservan; si
+   nada coincide se usa la lista completa. Ejemplo «gatos»: 59 refs → 37 candidatos.
+3. Se resuelven como máximo 36 candidatos con FxTwitter (`enrichStatuses`, lotes de 8, caché LRU 600).
+4. `relevantStatuses`: exige todos los términos significativos en texto, nombre/handle del autor o
+   texto citado; variantes sin `s`/`es`; si nada coincide, conserva la lista para no vaciar la búsqueda.
+5. `applySearchFilters` (local): contenido (Vídeos y GIFs / Solo vídeos / Solo GIFs), sensibilidad,
+   fecha y **idioma** (`es`/`en` sobre `status.lang`). Después ordena (Populares/Recientes).
+6. Paginación: 24 resultados por página; el lote filtrado se cachea 5 min en memoria
+   (`guestSearchCache`, 16 consultas+filtros); página 2 usa el resto del mismo lote si hay >24.
+7. Si no hay ningún resultado en red, la página 1 cae a la caché local `twbox_catalog.json`.
 
-1. **Sesión de X (cookies)** — `auth_token` + `ct0` (WebView compartido o pegado).
-2. **Temas del catálogo (con sesión)** — vacío = tendencias.
-3. **Región de tendencias** — WOEID.
-4. **Cuentas de respaldo (solo sin sesión)** — ids/handles; vacío = tarjeta de login.
-5. **Incluir GIFs en Populares/Recientes**.
-6. **Ocultar contenido sensible en Populares/Recientes**.
+Ejemplo de log real: `búsqueda invitado 'gatos' (1,0,0,0,0): 59 refs, 37 candidatos, 28 fichas,
+27 relevantes, 8 resultados` (filtro «Solo vídeos»; con el filtro por defecto eran 9).
 
-## 6. Verificación 14.3/14.4 (ExtYomi 0.4.16 x86_64)
+### Enlaces, IDs y perfiles
 
-- Instalada y confiada; Ajustes muestra los 6 apartados; hoja de filtros muestra los 5 selectores.
-- Invitado: catálogo FxTwitter, búsqueda local (`starship`), reproducción ya verificada en 14.1.
-- Cambio de cuentas de respaldo a `id:759251` → `feed invitado ... cuenta #0 id:759251`, solo CNN.
-- Cookies falsas `auth_token=abc; ct0=def` → sesión detectada, tendencias de España cargadas
-  (`Congreso`, `Clint Eastwood`, …), `SearchByRawQuery` devolvió 401 en los 4 temas y la app mostró
-  error/Reintentar sin caerse.
-- **Pendiente de prueba real**: respuesta 200 de `SearchByRawQuery` con cookies válidas de una
-  cuenta de X (no había sesión válida en el emulador). Si el formato nuevo difiere, revisar logcat
-  con etiqueta `TWbox` (`SearchByRawQuery errors/JSON`).
+- Enlace `x.com/.../status/<id>`, variantes `twitter.com`, `fxtwitter`, `fixupx`, `vxtwitter`, etc.,
+  o ID numérico → ficha directa de FxTwitter.
+- `@handle` o URL de perfil → medios recientes del perfil; tras la primera respuesta se guarda
+  `handle=id` en `handle_ids` y las páginas siguientes piden `id:<id>` (evita 404 intermitentes de
+  FxTwitter por handle). Probado `@NASA`: p1 80 con medios/28 vídeos; p2 74/25.
+- Un término suelto como `nasa` ya **no** abre la cuenta: es búsqueda de texto normal.
 
-## 7. Riesgos
+### Caché y persistencia
 
-- `SearchByRawQuery` y su id son de x-web (pueden cambiar); el parser tolera campos extra y hace
-  recorrido recursivo, pero un cambio de operación requiere actualizar el id/constantes en `XApi.kt`.
-- X puede exigir `x-client-transaction-id` en algunas cuentas/operaciones: si con sesión válida se
-  ve HTTP 404 en `SearchByRawQuery`, sería eso (no se ha portado el generador xclid).
-- FxTwitter es un servicio de terceros; límite 1000 req/min por IP.
-- Solo contenido público y para uso personal; no se saltan logins ni DRM; no se redistribuye
-  contenido. Las cookies quedan solo en las preferencias locales de la fuente.
+- `SharedPreferences` de la fuente: `catalog_topics`, `trends_region`, `include_gifs`,
+  `hide_sensitive`, `handle_ids`, `xfeed_*`, `cursor_*`.
+- `cacheDir/twbox_catalog.json`: hasta 120 `CachedPost` (id, url, título, autor, miniatura,
+  descripción, género, `searchText`, fecha, likes, sensible, hasVideo, hasGif, **lang**). Lo
+  alimentan catálogo, búsquedas y perfiles; lo usa la búsqueda local de respaldo.
+- Memoria (compañera, sobrevive recreación de instancia): `statusCache` LRU 600, `trendsCache`
+  10 min, `guestToken` 3 h, `guestSearchCache` 5 min/16 entradas.
+
+## 4. Ajustes (4 apartados)
+
+1. **Temas del catálogo** — vacío = tendencias actuales de X según la región. Una línea por tema:
+   `#etiqueta`, texto libre o `@cuenta` (también `@cuenta texto` → `from:cuenta texto`). `//` comenta.
+2. **Región de tendencias** — lista de 11 regiones/WOEID.
+3. **Incluir GIFs en Populares/Recientes**.
+4. **Ocultar contenido sensible en Populares/Recientes**.
+
+## 5. Filtros de búsqueda (5 selectores visibles en la hoja «Filter»)
+
+- **Contenido**: Vídeos y GIFs / Solo vídeos / Solo GIFs.
+- **Orden**: Populares / Recientes.
+- **Fecha**: cualquier fecha, 24 h, semana, mes, 3 meses, año (filtro local por `created_timestamp`).
+- **Idioma**: Cualquiera / Español / Inglés (filtro local por `lang`).
+- **Contenido sensible**: Ocultar / Mostrar.
+
+Todos se aplican localmente sobre el lote de resultados; cambiarlos vuelve a ejecutar la búsqueda
+con nueva clave de caché.
+
+## 6. Protección contra el fondo de ExtYomi
+
+ExtYomi Home llama a `getSearchAnime(1, títuloAnime, ...)` para cada sugerencia de AniList
+(`StandaloneFeedScreenModel.findLocalEntry` / `findSourceEntry`). En la primera prueba de 14.5 esas
+~8 búsquedas automáticas dispararon ~480 peticiones FxTwitter en pocos segundos → HTTP 429 y
+desafíos de Cloudflare (el interceptor de la app intentaba abrir WebView). Solución:
+
+- `isHomeBackgroundLookup()` detecta esas dos rutas por pila de llamadas y responde al instante desde
+  la caché local (`MODE_LOCAL`), sin red. Verificado: solo logs `búsqueda local (fondo Home) ...`,
+  0 búsquedas de red y 0 HTTP 429 al cargar Home.
+- Las búsquedas normales (pantalla de búsqueda de la fuente o búsqueda inline de Home) sí van a red.
+- Además: pacing FxTwitter (85 ms), `enrichStatuses` serializado (dos páginas que piden el mismo tema
+  comparten caché y no duplican peticiones), cliente OkHttp sin Cloudflare/WebView y reintentos con
+  `Retry-After`.
+
+## 7. Verificación 14.5 (ExtYomi 0.4.16 x86_64, 24-dic-2026)
+
+- APK release local 14.5 instalada y confiada; Ajustes muestra solo los 4 apartados; hoja de filtros
+  con los 5 selectores.
+- Catálogo por defecto sin cuenta: Populares p1 = 24 vídeos de `[Congreso | Feliz Nochebuena]`,
+  p2 = 23 vídeos de `[Clint Eastwood | #FelizJueves]`; temas sin resultados (`Cayetana`,
+  `Isabel y Fernando`) se saltan pasando por Yahoo → DDG → Bing; 0 HTTP 429, 0 Cloudflare.
+- Búsqueda `gatos`: 59 refs → 37 candidatos → 28 fichas → 27 relevantes → 9 resultados (8 con «Solo
+  vídeos»); resultados visiblemente de gatos.
+- `@NASA`: 28 vídeos en p1, 25 en p2, reutilizando `id:11348282`.
+- Tema personalizado `gatos`: el catálogo muestra vídeos de gatos sin cuenta, `más=false` y sin
+  bucle de paginación; al vaciar el ajuste vuelven las tendencias reales.
+- Reproducción: `vídeo 2126519540360077725 #0 (video) -> 3 calidad(es)`; mpv/MediaCodec decodificando;
+  player con 00:03/00:29 y pistas de audio cargadas.
+- Fondo de Home: solo búsquedas locales, sin red ni 429.
+- Publicaciones borradas/protegidas (401/404 de FxTwitter) se omiten sin romper la página.
+
+## 8. Limitaciones y riesgos
+
+- X bloquea a invitados su propia búsqueda/exploración (`SearchByRawQuery` devuelve 404 incluso con
+  el id actual `wpr2r_G_rNu2D8tj6_LEnA` y el antiguo; el flujo con sesión se retiró). El catálogo y la
+  búsqueda dependen de que Yahoo/Bing/DDG indexen posts de X; la cobertura no es exhaustiva ni en
+  tiempo real y varía por región/tema.
+- Yahoo puede devolver 500 puntuales (se reintenta 3 veces) o 0 resultados para términos raros; DDG
+  puede limitar la IP; Bing suele devolver menos resultados.
+- FxTwitter es un servicio de terceros con límite de 1000 req/min por IP (compartida si hay más
+  dispositivos tras la misma IP); por eso el pacing y los reintentos. Posts borrados, protegidos o
+  restringidos (401/404) se saltan.
+- La búsqueda de texto enriquece como máximo 36 candidatos tras el prefiltro (24 por página); si la
+  consulta tiene muchísimos resultados, no hay paginación más allá de ese lote.
+- La detección del fondo de Home depende de los nombres `StandaloneFeedScreenModel.findLocalEntry` y
+  `findSourceEntry` de ExtYomi 0.4.16; si una versión futura los ofusca/cambia, Home podría volver a
+  lanzar búsquedas de red (mitigado por caché y pacing, pero más lento).
+- Solo contenido público y uso personal; sin login, cookies, DRM ni contenido redistribuido. TWbox
+  no está afiliada a X Corp., Yahoo, DuckDuckGo, Microsoft ni FxEmbed.

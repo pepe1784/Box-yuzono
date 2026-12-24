@@ -19,9 +19,12 @@ import eu.kanade.tachiyomi.network.GET
 import keiyoushi.utils.applicationContext
 import keiyoushi.utils.getPreferencesLazy
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
-import okhttp3.CookieJar
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -30,25 +33,23 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.File
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 /**
  * TWbox: X/Twitter videos as a normal Aniyomi/ExtYomi video source.
  *
- * - Catálogo general y búsqueda de texto usan la sesión de X del usuario (cookies del WebView de
- *   ExtYomi o pegadas en ajustes) contra la API Relay de x-web:
- *   `https://api.x.com/graphql/<op>/SearchByRawQuery` y tendencias de X. Sin sesión, X bloquea
- *   search/explore (HTTP 404) aunque acepte perfiles; se cae al catálogo de cuentas de respaldo
- *   (FxTwitter) y a la búsqueda local en la caché.
- * - La API pública de FxTwitter (`/2/status/<id>`) resuelve fichas, episodios y URLs directas
- *   MP4/HLS de video.twimg.com.
- * - Separación de medios: los videos/GIF de X (`video`/`animated_gif`) son reproducibles y las
- *   fotos (`photo`) no entran al catálogo; enlazar una publicación solo de imágenes devuelve una
- *   ficha informativa con 0 episodios.
+ * - Funciona sin cuenta de X (no pide login ni lee cookies). El catálogo general y la búsqueda
+ *   de texto descubren publicaciones con vídeo indexadas de x.com mediante la búsqueda de vídeos
+ *   de Yahoo (`site:x.com ... video`), con la búsqueda de vídeos de DuckDuckGo y la de Bing como
+ *   respaldos. Cada publicación se resuelve con la API pública de FxTwitter (`/2/status/<id>`).
+ * - Las tendencias salen del endpoint de invitado de X (`trends/place.json` por región); también
+ *   se pueden fijar «Temas del catálogo» propios (#etiqueta, texto libre o @cuenta).
+ * - Los videos/GIF de X (`video`/`animated_gif`) son reproducibles; las fotos (`photo`) no entran
+ *   al catálogo y una publicación solo de imágenes abre una ficha informativa con 0 episodios.
  */
 class TwBox :
     AnimeHttpSource(),
@@ -66,8 +67,10 @@ class TwBox :
         .set("User-Agent", UA)
         .set("Accept", "application/json")
 
+    // Own OkHttp client (without the app's Cloudflare WebView interceptor): these are public
+    // JSON/HTML APIs, and a challenge must simply fail fast instead of opening a WebView prompt.
     override val client: OkHttpClient by lazy {
-        network.client.newBuilder()
+        OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .addInterceptor(TwboxLocalInterceptor())
@@ -84,227 +87,130 @@ class TwBox :
             .build()
     }
 
-    // Shared app cookie jar (shared with the WebView) + manual cookies from settings. The jar is
-    // turned off on this client so BridgeInterceptor does not overwrite the merged Cookie header.
-    private val xClient: OkHttpClient by lazy {
-        val sharedJar = client.cookieJar
-        client.newBuilder()
-            .cookieJar(CookieJar.NO_COOKIES)
-            .addInterceptor { chain ->
-                val request = chain.request()
-                val host = request.url.host
-                val usesX = host == "x.com" || host.endsWith(".x.com") ||
-                    host == "twitter.com" || host.endsWith(".twitter.com")
-                if (!usesX) return@addInterceptor chain.proceed(request)
-                val cookies = mergedCookies(sharedJar)
-                if (cookies.isEmpty()) return@addInterceptor chain.proceed(request)
-                val cookieHeader = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
-                chain.proceed(request.newBuilder().header("Cookie", cookieHeader).build())
-            }
+    private val webHeaders: Headers by lazy {
+        Headers.Builder()
+            .add("User-Agent", UA)
+            .add("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+            .add("Accept-Language", "es-ES,es;q=0.9,en;q=0.8")
             .build()
     }
 
-    // Cookie-less client for guest tokens and trends (X serves trends to guests).
-    private val guestClient: OkHttpClient by lazy {
-        client.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+    private val jsonWebHeaders: Headers by lazy {
+        webHeaders.newBuilder()
+            .set("Accept", "application/json, text/javascript, */*; q=0.01")
+            .set("Referer", "https://duckduckgo.com/")
+            .build()
     }
 
     // ============================ Catalogue ============================
 
     override fun popularAnimeRequest(page: Int): Request = catalogRequest(page, MODE_POPULAR)
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
-        return when (response.request.header(HEADER_MODE)) {
-            MODE_X_POPULAR -> parseXCatalog(response, MODE_POPULAR)
-            else -> parseFeed(response, MODE_POPULAR)
-        }
-    }
+    override fun popularAnimeParse(response: Response): AnimesPage = parseCatalog(response, MODE_POPULAR)
 
     override fun latestUpdatesRequest(page: Int): Request = catalogRequest(page, MODE_LATEST)
 
-    override fun latestUpdatesParse(response: Response): AnimesPage {
-        return when (response.request.header(HEADER_MODE)) {
-            MODE_X_LATEST -> parseXCatalog(response, MODE_LATEST)
-            else -> parseFeed(response, MODE_LATEST)
-        }
-    }
+    override fun latestUpdatesParse(response: Response): AnimesPage = parseCatalog(response, MODE_LATEST)
 
-    private fun catalogRequest(page: Int, mode: String): Request {
-        val pageNo = page.coerceAtLeast(1)
-        return if (currentXSession() != null) {
-            GET("https://$TWBOX_LOCAL_HOST/xcatalog", headers).newBuilder()
-                .header(HEADER_MODE, if (mode == MODE_POPULAR) MODE_X_POPULAR else MODE_X_LATEST)
-                .header(HEADER_PAGE, pageNo.toString())
-                .build()
-        } else {
-            feedRequest(pageNo, mode)
-        }
-    }
+    private fun catalogRequest(page: Int, mode: String): Request = GET("https://$TWBOX_LOCAL_HOST/catalog", headers).newBuilder()
+        .header(HEADER_MODE, mode)
+        .header(HEADER_PAGE, page.coerceAtLeast(1).toString())
+        .build()
 
-    /** Catálogo general con sesión: una tendencia/tema por página, buscando solo vídeos. */
-    private fun parseXCatalog(response: Response, mode: String): AnimesPage {
-        val page = response.request.header(HEADER_PAGE)?.toIntOrNull() ?: 1
+    /**
+     * Guest catalogue: each page mixes videos discovered for [CATALOG_TOPICS_PER_PAGE] topics
+     * (live X trends by default, or the user's custom topics). Topics with no video posts are
+     * skipped, and the next page resumes at the next topic.
+     */
+    private fun parseCatalog(response: Response, mode: String): AnimesPage {
+        val page = response.request.header(HEADER_PAGE)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
         response.close()
-        val product = if (mode == MODE_POPULAR) "Top" else "Latest"
-        val topics = catalogTopics()
-        if (topics.isEmpty()) return AnimesPage(emptyList(), false)
         val includeGifs = includeGifs()
         val hideSensitive = hideSensitive()
+        val topics = catalogTopics()
+        if (topics.isEmpty()) return AnimesPage(emptyList(), false)
+
         val stored = if (page <= 1) null else xFeedIndex(mode, topics, page)
-        val start = ((stored ?: (page - 1)) % topics.size + topics.size) % topics.size
-        var found: List<FxStatus> = emptyList()
-        var usedIndex = start
-        var attempts = 0
-        while (attempts < X_TOPIC_ATTEMPTS && attempts < topics.size) {
-            val index = (start + attempts) % topics.size
-            val topic = topics[index]
-            val rawQuery = buildTopicQuery(topic)
-            val result = searchX(rawQuery, product, cursor = null)
-            val candidates = result?.statuses.orEmpty()
+        val start = ((stored ?: 0) % topics.size + topics.size) % topics.size
+        val collected = LinkedHashMap<String, FxStatus>()
+        val usedTopics = mutableListOf<String>()
+        // With a long topic list (live trends) pages may wrap around and start again from the first
+        // topic. Short custom lists are exhausted after a single pass instead of repeating the same
+        // small set forever (which would also make the grid auto-load identical pages).
+        val canCycle = topics.size > CATALOG_TOPICS_PER_PAGE * 2
+        val enrichLimit = if (canCycle) DDG_ENRICH_PER_TOPIC else DDG_ENRICH_PER_CUSTOM_TOPIC
+        val remaining = if (canCycle) topics.size else (topics.size - start).coerceAtLeast(1)
+        val maxTries = minOf(CATALOG_TOPIC_TRIES, remaining)
+        val minTopics = minOf(CATALOG_MIN_TOPICS, maxTries)
+        var tried = 0
+        while (tried < maxTries) {
+            if (tried >= minTopics && collected.size >= X_FEED_PAGE_LIMIT) break
+            if (tried >= CATALOG_TOPICS_PER_PAGE && collected.size >= CATALOG_MIN_PAGE) break
+            val topic = topics[(start + tried) % topics.size]
+            val candidates = topicStatuses(topic, enrichLimit)
                 .filter { isCatalogCandidate(it, includeGifs, hideSensitive) }
-                .distinctBy { it.id }
             if (candidates.isNotEmpty()) {
-                found = candidates
-                usedIndex = index
-                break
+                usedTopics += topic
+                candidates.forEach { status ->
+                    if (collected.size < X_FEED_PAGE_LIMIT) collected.putIfAbsent(status.id, status)
+                }
             }
-            attempts++
+            tried++
         }
-        val next = if (found.isNotEmpty()) usedIndex + 1 else start + attempts + 1
-        val hasNext = next < topics.size
-        saveXFeedIndex(mode, topics, page + 1, if (hasNext) next else null)
-        if (found.isEmpty()) {
-            Log.w(TAG, "catálogo X $product p$page sin vídeos en ${attempts} tema(s)")
+
+        val next = (start + tried) % topics.size
+        val hasNext = collected.isNotEmpty() && (start + tried < topics.size || canCycle)
+        if (collected.isNotEmpty()) {
+            saveXFeedIndex(mode, topics, page + 1, next)
+            cachePosts(collected.values.toList())
+        }
+        if (collected.isEmpty()) {
+            Log.w(TAG, "catálogo $mode p$page sin vídeos (temas intentados: $tried)")
             return AnimesPage(emptyList(), false)
         }
-        found.forEach(::rememberStatus)
-        cachePosts(found)
-        val sorted = when (mode) {
-            MODE_POPULAR -> found.sortedWith(
+        val sorted = if (mode == MODE_POPULAR) {
+            collected.values.sortedWith(
                 compareByDescending<FxStatus> { popularity(it) }
                     .thenByDescending { it.created_timestamp ?: 0L },
             )
-            else -> found.sortedByDescending { it.created_timestamp ?: 0L }
+        } else {
+            collected.values.sortedByDescending { it.created_timestamp ?: 0L }
         }
         val entries = sorted.take(X_FEED_PAGE_LIMIT).map { animeFromStatus(it) }
         Log.d(
             TAG,
-            "catálogo X $product p$page tema '${topics.getOrNull(usedIndex)}' -> " +
-                "${entries.size} vídeos, más=$hasNext",
+            "catálogo $mode p$page: ${entries.size} vídeos (${collected.size} candidatos) de " +
+                "[${usedTopics.joinToString(" | ").take(120)}]; siguiente=$next, más=$hasNext",
         )
         return AnimesPage(entries, hasNext)
     }
 
     private fun catalogTopics(): List<String> {
-        val custom = preferences.getString(PREF_TOPICS_KEY, "").orEmpty()
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("//") }
-            .distinctBy { it.lowercase(Locale.US) }
-            .take(MAX_TOPICS)
-            .toList()
+        val custom = customTopics()
         if (custom.isNotEmpty()) return custom
         val trends = fetchTrends(selectedWoeid()).take(MAX_TOPICS)
         return trends.ifEmpty { FALLBACK_TOPICS }
     }
 
-    private fun buildTopicQuery(topic: String): String {
-        val clean = topic.trim()
-        val base = if (clean.startsWith("@")) {
-            val handle = clean.drop(1).substringBefore(' ').trim()
-            val rest = clean.substringAfter(' ', "").trim()
-            "from:$handle${if (rest.isEmpty()) "" else " $rest"}"
+    /** Returns the full posts found for one catalogue topic (already resolved via FxTwitter). */
+    private fun topicStatuses(topic: String, enrichLimit: Int): List<FxStatus> {
+        val clean = topic.trim().take(MAX_TOPIC_LENGTH)
+        val first = clean.substringBefore(' ')
+        val rest = clean.substringAfter(' ', "").trim()
+        val base = if (first.startsWith("@") && first.length in 2..16) {
+            "from:${first.drop(1)}" + if (rest.isEmpty()) "" else " $rest"
         } else {
             clean
         }
-        return if (base.contains("filter:", ignoreCase = true)) base else "$base filter:video"
-    }
-
-    /** Guest fallback: one page per configured account via FxTwitter (no session needed). */
-    private fun feedRequest(page: Int, mode: String): Request {
-        val pageNo = page.coerceAtLeast(1)
-        val accounts = catalogAccounts()
-        if (accounts.isEmpty()) {
-            return GET("https://$TWBOX_LOCAL_HOST/login-helper", headers).newBuilder()
-                .header(HEADER_MODE, MODE_LOGIN)
-                .header(HEADER_PAGE, pageNo.toString())
-                .build()
-        }
-        val stored = if (pageNo <= 1) null else feedIndex(mode, accounts, pageNo)
-        val rawIndex = stored ?: (pageNo - 1)
-        val index = ((rawIndex % accounts.size) + accounts.size) % accounts.size
-        val account = accounts[index]
-        val url = fxMediaUrl(account.target, count = MEDIA_PAGE_COUNT)
-        Log.d(TAG, "feed invitado $mode p$pageNo -> cuenta #$index ${account.target}")
-        return apiGet(url).newBuilder()
-            .header(HEADER_MODE, mode)
-            .header(HEADER_PAGE, pageNo.toString())
-            .header(HEADER_ACCOUNT_INDEX, index.toString())
-            .build()
-    }
-
-    private fun parseFeed(response: Response, mode: String): AnimesPage {
-        val request = response.request
-        val page = request.header(HEADER_PAGE)?.toIntOrNull() ?: 1
-        val accounts = catalogAccounts()
-        if (request.header(HEADER_MODE) == MODE_LOGIN || accounts.isEmpty()) {
-            response.close()
-            return if (page <= 1) AnimesPage(listOf(loginHelperAnime()), false) else AnimesPage(emptyList(), false)
-        }
-        val index = request.header(HEADER_ACCOUNT_INDEX)?.toIntOrNull() ?: (page - 1)
-        val body = response.use { it.body.string() }
-        val first = parseFxMediaPage(body)
-            ?: throw Exception("FxTwitter devolvió una respuesta no válida (HTTP ${response.code}).")
-        val includeGifs = includeGifs()
-        val hideSensitive = hideSensitive()
-        val statuses = first.results.toMutableList()
-        first.results.forEach(::rememberStatus)
-        cachePosts(first.results)
-
-        var lastIndex = index
-        var extra = 0
-        val maxExtra = minOf(MAX_FEED_ACCOUNT_SKIPS, accounts.size - 1)
-        while (lastIndex + 1 < accounts.size && extra < maxExtra &&
-            filterStatuses(statuses, includeGifs, hideSensitive).isEmpty()
-        ) {
-            extra++
-            lastIndex++
-            val fetched = fetchMediaPage(accounts[lastIndex].target) ?: break
-            fetched.results.forEach(::rememberStatus)
-            cachePosts(fetched.results)
-            statuses += fetched.results
-        }
-
-        val next = lastIndex + 1
-        saveFeedIndex(mode, accounts, page + 1, if (next in accounts.indices) next else null)
-        val entries = entriesFor(statuses, mode, includeGifs, hideSensitive)
-            .take(FEED_PAGE_LIMIT)
-            .map { animeFromStatus(it) }
-            .toMutableList()
-        if (page == 1) entries.add(0, loginHelperAnime())
+        val ids = discoverStatusIds(base)
+        if (ids.isEmpty()) return emptyList()
+        val statuses = enrichStatuses(ids, enrichLimit)
         Log.d(
             TAG,
-            "feed invitado $mode p$page: cuenta #$lastIndex, ${first.results.size} con medios, " +
-                "${entries.size} vídeos mostrados, más=${next in accounts.indices}",
+            "tema '$clean': ${ids.size} refs, ${statuses.size} fichas, " +
+                "${statuses.count { it.playableVideos.isNotEmpty() }} con vídeo",
         )
-        return AnimesPage(entries, next in accounts.indices)
-    }
-
-    private fun entriesFor(
-        statuses: List<FxStatus>,
-        mode: String,
-        includeGifs: Boolean,
-        hideSensitive: Boolean,
-    ): List<FxStatus> {
-        val filtered = filterStatuses(statuses, includeGifs, hideSensitive)
-        val sorted = when (mode) {
-            MODE_POPULAR -> filtered.sortedWith(
-                compareByDescending<FxStatus> { popularity(it) }
-                    .thenByDescending { it.created_timestamp ?: 0L },
-            )
-            else -> filtered.sortedByDescending { it.created_timestamp ?: 0L }
-        }
-        return sorted.distinctBy { it.id }
+        return statuses
     }
 
     private fun filterStatuses(
@@ -350,29 +256,57 @@ class TwBox :
             return profileSearchRequest(handle, pageNo)
         }
 
-        // A bare word that matches a configured account (for example "nasa") opens its videos.
-        if (BARE_HANDLE_REGEX.matches(trimmed)) {
-            resolveHandleToId(trimmed)?.let {
-                return profileSearchRequest(trimmed, pageNo)
-            }
-        }
-
         val state = filterState(filters)
-        return if (currentXSession() != null) {
-            xSearchRequest(pageNo, trimmed, state)
-        } else {
-            localSearchRequest(pageNo, trimmed, state)
+        // ExtYomi's Home resolves AniList suggestions by calling every source's search with the
+        // anime's title (StandaloneFeedScreenModel.findLocalEntry/findSourceEntry). Those are not
+        // user searches: answer instantly from the local cache instead of spending discovery and
+        // FxTwitter requests on a dozen unrelated titles every time Home loads.
+        if (isHomeBackgroundLookup()) {
+            return localSearchRequest(pageNo, trimmed, state)
         }
+        return GET("https://$TWBOX_LOCAL_HOST/searchguest", headers).newBuilder()
+            .header(HEADER_MODE, MODE_GUEST_SEARCH)
+            .header(HEADER_PAGE, pageNo.toString())
+            .header(HEADER_QUERY, Uri.encode(trimmed.take(MAX_QUERY)))
+            .header(HEADER_FILTERS, encodeFilters(state))
+            .build()
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
-        return when (response.request.header(HEADER_MODE)) {
-            MODE_STATUS -> parseStatusSearch(response)
-            MODE_PROFILE -> parseProfileResponse(response)
-            MODE_X_SEARCH -> parseXSearch(response)
-            MODE_TEXT -> parseLocalSearch(response)
-            else -> AnimesPage(emptyList(), false)
-        }
+    private fun isHomeBackgroundLookup(): Boolean = Thread.currentThread().stackTrace.any { frame ->
+        frame.className.contains("StandaloneFeedScreenModel") &&
+            (
+                frame.className.contains("findLocalEntry") ||
+                    frame.className.contains("findSourceEntry") ||
+                    frame.methodName == "findLocalEntry" ||
+                    frame.methodName == "findSourceEntry"
+                )
+    }
+
+    private fun localSearchRequest(page: Int, query: String, state: XFilterState): Request = GET("https://$TWBOX_LOCAL_HOST/localsearch", headers).newBuilder()
+        .header(HEADER_MODE, MODE_LOCAL)
+        .header(HEADER_PAGE, page.toString())
+        .header(HEADER_QUERY, Uri.encode(query.take(MAX_QUERY)))
+        .header(HEADER_FILTERS, encodeFilters(state))
+        .build()
+
+    override fun searchAnimeParse(response: Response): AnimesPage = when (response.request.header(HEADER_MODE)) {
+        MODE_STATUS -> parseStatusSearch(response)
+        MODE_PROFILE -> parseProfileResponse(response)
+        MODE_GUEST_SEARCH -> parseGuestSearch(response)
+        MODE_LOCAL -> parseLocalSearch(response)
+        else -> AnimesPage(emptyList(), false)
+    }
+
+    private fun parseLocalSearch(response: Response): AnimesPage {
+        val request = response.request
+        val page = request.header(HEADER_PAGE)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val query = Uri.decode(request.header(HEADER_QUERY).orEmpty()).trim()
+        val state = request.header(HEADER_FILTERS)?.let(::decodeFilters) ?: XFilterState()
+        response.close()
+        if (query.isEmpty()) return AnimesPage(emptyList(), false)
+        val entries = localSearchAnimes(query, state, page, SEARCH_PAGE_LIMIT)
+        if (entries.isNotEmpty()) Log.d(TAG, "búsqueda local (fondo Home) '$query' -> ${entries.size}")
+        return AnimesPage(entries, false)
     }
 
     private fun parseStatusSearch(response: Response): AnimesPage {
@@ -387,63 +321,146 @@ class TwBox :
         return AnimesPage(listOf(animeFromStatus(status)), false)
     }
 
-    private fun xSearchRequest(page: Int, query: String, state: XFilterState): Request {
-        return GET("https://$TWBOX_LOCAL_HOST/xsearch", headers).newBuilder()
-            .header(HEADER_MODE, MODE_X_SEARCH)
-            .header(HEADER_PAGE, page.toString())
-            .header(HEADER_QUERY, Uri.encode(query.take(MAX_QUERY)))
-            .header(HEADER_FILTERS, encodeFilters(state))
-            .build()
-    }
-
-    /** Búsqueda real en X (SearchByRawQuery) con sesión; aplica filtros de forma local y servidor. */
-    private fun parseXSearch(response: Response): AnimesPage {
-        val page = response.request.header(HEADER_PAGE)?.toIntOrNull() ?: 1
-        val query = Uri.decode(response.request.header(HEADER_QUERY).orEmpty()).trim()
-        val state = response.request.header(HEADER_FILTERS)?.let(::decodeFilters) ?: XFilterState()
+    /**
+     * Guest text search: discover X video posts through Yahoo/DuckDuckGo video search, enrich them
+     * with FxTwitter, keep the relevant ones, apply all filters locally, sort and slice. The whole
+     * batch is cached in memory so following pages do not repeat the network work. If discovery
+     * yields nothing, the local catalogue cache answers as a last resort.
+     */
+    private fun parseGuestSearch(response: Response): AnimesPage {
+        val request = response.request
+        val page = request.header(HEADER_PAGE)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val query = Uri.decode(request.header(HEADER_QUERY).orEmpty()).trim()
+        val state = request.header(HEADER_FILTERS)?.let(::decodeFilters) ?: XFilterState()
         response.close()
         if (query.isEmpty()) return AnimesPage(emptyList(), false)
-        val product = if (state.sort == SORT_LATEST) "Latest" else "Top"
-        val cutoff = cutoffSeconds(state)
-        val parts = mutableListOf(query)
-        if (!query.contains("filter:video", ignoreCase = true)) parts += "filter:video"
-        when (state.language) {
-            LANG_ES -> parts += "lang:es"
-            LANG_EN -> parts += "lang:en"
+
+        val cacheKey = "$query|${encodeFilters(state)}"
+        val now = System.currentTimeMillis()
+        val cached = synchronized(guestSearchCache) {
+            guestSearchCache[cacheKey]?.takeIf { now - it.first < SEARCH_CACHE_TTL_MS }?.second
         }
-        cutoff?.let { parts += "since:" + formatDateOnly(it) }
-        val rawQuery = parts.joinToString(" ")
-        val queryHash = Integer.toHexString("$product|$rawQuery".hashCode())
-        val cursor = if (page <= 1) null else xSearchCursor(queryHash, page)
-        var result = searchX(rawQuery, product, cursor)
-        var next = result?.nextCursor
-        var statuses = result?.statuses.orEmpty()
-        var skips = 0
-        while (applySearchFilters(statuses, state).isEmpty() && !next.isNullOrEmpty() && skips < X_EMPTY_SEARCH_SKIPS) {
-            skips++
-            val following = searchX(rawQuery, product, next) ?: break
-            statuses = following.statuses
-            next = following.nextCursor
-        }
-        statuses.forEach(::rememberStatus)
-        cachePosts(statuses)
-        val filtered = applySearchFilters(statuses, state)
-        val sorted = if (state.sort == SORT_LATEST) {
-            filtered.sortedByDescending { it.created_timestamp ?: 0L }
-        } else {
-            filtered.sortedWith(
-                compareByDescending<FxStatus> { popularity(it) }
-                    .thenByDescending { it.created_timestamp ?: 0L },
+        var results: List<FxStatus>? = cached
+        if (results == null) {
+            val cleanQuery = query.replace(FILTER_VIDEO_REGEX, " ")
+                .replace(WHITESPACE_REGEX, " ")
+                .trim()
+            val refs = discoverVideoRefs(cleanQuery)
+            val candidateRefs = prefilterRefs(refs, cleanQuery)
+            val ids = candidateRefs.map { it.id }
+            val statuses = enrichStatuses(ids, SEARCH_ENRICH_LIMIT)
+            val relevant = relevantStatuses(statuses, cleanQuery)
+            val filtered = applySearchFilters(relevant, state)
+            val sorted = if (state.sort == SORT_LATEST) {
+                filtered.sortedByDescending { it.created_timestamp ?: 0L }
+            } else {
+                filtered.sortedWith(
+                    compareByDescending<FxStatus> { popularity(it) }
+                        .thenByDescending { it.created_timestamp ?: 0L },
+                )
+            }
+            results = sorted
+            if (sorted.isNotEmpty()) {
+                cachePosts(sorted)
+                synchronized(guestSearchCache) {
+                    guestSearchCache[cacheKey] = now to sorted
+                    while (guestSearchCache.size > SEARCH_CACHE_SIZE) {
+                        val oldest = guestSearchCache.keys.firstOrNull() ?: break
+                        guestSearchCache.remove(oldest)
+                    }
+                }
+            }
+            Log.d(
+                TAG,
+                "búsqueda invitado '$query' (${encodeFilters(state)}): ${refs.size} refs, " +
+                    "${ids.size} candidatos, ${statuses.size} fichas, ${relevant.size} relevantes, " +
+                    "${sorted.size} resultados",
             )
         }
-        saveXSearchCursor(queryHash, page + 1, next)
-        val entries = sorted.take(X_SEARCH_LIMIT).map { animeFromStatus(it) }
-        Log.d(
-            TAG,
-            "búsqueda X '${query.take(50)}' p$page -> ${entries.size} vídeos, " +
-                "saltos=$skips, más=${!next.isNullOrEmpty()}",
-        )
-        return AnimesPage(entries, !next.isNullOrEmpty())
+
+        val all = results.orEmpty()
+        val from = (page - 1) * SEARCH_PAGE_LIMIT
+        if (from >= all.size) {
+            if (page == 1 && all.isEmpty()) {
+                val local = localSearchAnimes(query, state, page = 1, limit = SEARCH_PAGE_LIMIT)
+                if (local.isNotEmpty()) {
+                    Log.d(TAG, "búsqueda '$query' sin resultados en red: ${local.size} de caché local")
+                    return AnimesPage(local, false)
+                }
+            }
+            return AnimesPage(emptyList(), false)
+        }
+        val slice = all.subList(from, minOf(from + SEARCH_PAGE_LIMIT, all.size))
+            .map { animeFromStatus(it) }
+        val hasNext = from + SEARCH_PAGE_LIMIT < all.size
+        return AnimesPage(slice, hasNext)
+    }
+
+    /**
+     * Search-discovery results mix loose matches (accounts with a similar name, unrelated popular
+     * videos). Keep posts whose text/author contains every meaningful query token; if that would
+     * drop everything (e.g. the word only appeared in an indexed title), keep the discovery list.
+     */
+    private fun relevantStatuses(statuses: List<FxStatus>, rawQuery: String): List<FxStatus> {
+        val tokens = queryTokens(rawQuery)
+        if (tokens.isEmpty() || statuses.isEmpty()) return statuses
+        val matched = statuses.filter { status ->
+            val haystack = normalizeSearch(
+                buildString {
+                    append(status.text)
+                    append(' ')
+                    append(status.author?.name.orEmpty())
+                    append(' ')
+                    append(status.author?.screen_name.orEmpty())
+                    append(' ')
+                    append(status.handle)
+                    append(' ')
+                    append(status.quote?.text.orEmpty())
+                },
+            )
+            tokens.all { token -> tokenVariants(token).any { haystack.contains(it) } }
+        }
+        return matched.ifEmpty { statuses }
+    }
+
+    private fun queryTokens(rawQuery: String): List<String> = rawQuery.split(WHITESPACE_REGEX)
+        .map { it.trim().removePrefix("#") }
+        .filter { it.length >= 2 && !it.contains(':') && !it.startsWith("-") }
+        .map(::normalizeSearch)
+        .filter { it.isNotEmpty() }
+        .distinct()
+
+    /**
+     * Uses the title/description Yahoo already returns for each result to drop candidates that do
+     * not mention the query, before spending FxTwitter requests. Unjudgeable refs (no metadata)
+     * are kept; if nothing matches, fall back to the full discovery list.
+     */
+    private fun prefilterRefs(refs: List<DdgVideoRef>, rawQuery: String): List<DdgVideoRef> {
+        val tokens = queryTokens(rawQuery)
+        if (tokens.isEmpty() || refs.isEmpty()) return refs
+        val judged = refs.filter { !it.title.isNullOrBlank() || !it.description.isNullOrBlank() }
+        if (judged.isEmpty()) return refs
+        val matched = refs.filter { ref ->
+            val meta = buildString {
+                append(ref.title.orEmpty())
+                append(' ')
+                append(ref.description.orEmpty())
+            }
+            if (meta.isBlank()) return@filter true
+            val haystack = normalizeSearch(meta)
+            tokens.all { token -> tokenVariants(token).any { haystack.contains(it) } }
+        }
+        return matched.ifEmpty { refs }
+    }
+
+    private fun normalizeSearch(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFD)
+        .replace(DIACRITICS_REGEX, "")
+        .lowercase(Locale.US)
+
+    private fun tokenVariants(token: String): List<String> = buildList {
+        add(token)
+        if (token.length >= 4 && token.endsWith("s")) add(token.dropLast(1))
+        if (token.length >= 5 && token.endsWith("es")) add(token.dropLast(2))
     }
 
     private fun applySearchFilters(statuses: List<FxStatus>, state: XFilterState): List<FxStatus> {
@@ -458,8 +475,61 @@ class TwBox :
             }
             val sensitiveOk = state.sensitive == SENSITIVE_SHOW || status.possibly_sensitive != true
             val periodOk = cutoff == null || (status.created_timestamp ?: Long.MAX_VALUE) >= cutoff
-            contentOk && sensitiveOk && periodOk
+            val languageOk = matchesLanguage(status.lang, state.language)
+            contentOk && sensitiveOk && periodOk && languageOk
         }.distinctBy { it.id }
+    }
+
+    private fun matchesLanguage(rawLang: String?, language: Int): Boolean {
+        if (language == 0) return true
+        val code = rawLang?.trim()?.lowercase(Locale.US).orEmpty()
+        return when (language) {
+            LANG_ES -> code == "es" || code.startsWith("es-")
+            LANG_EN -> code == "en" || code.startsWith("en-")
+            else -> true
+        }
+    }
+
+    private fun localSearchAnimes(
+        query: String,
+        state: XFilterState,
+        page: Int,
+        limit: Int,
+    ): List<SAnime> {
+        val tokens = query.split(WHITESPACE_REGEX)
+            .map { it.trim().removePrefix("#").lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return emptyList()
+        val cutoff = cutoffSeconds(state)
+        val filtered = cachedPosts().asSequence()
+            .filter { post ->
+                val contentOk = when (state.content) {
+                    CONTENT_VIDEOS_ONLY -> post.hasVideo
+                    CONTENT_GIFS_ONLY -> post.hasGif && !post.hasVideo
+                    else -> true
+                }
+                val sensitiveOk = state.sensitive == SENSITIVE_SHOW || !post.sensitive
+                val periodOk = cutoff == null || post.created >= cutoff
+                val languageOk = matchesLanguage(post.lang, state.language)
+                contentOk && sensitiveOk && periodOk && languageOk
+            }
+            .filter { post ->
+                val haystack = post.searchText.lowercase(Locale.US)
+                tokens.all { haystack.contains(it) }
+            }
+        val sorted = if (state.sort == SORT_LATEST) {
+            filtered.sortedByDescending { it.created }
+        } else {
+            filtered.sortedWith(
+                compareByDescending<CachedPost> { it.likes }
+                    .thenByDescending { it.created },
+            )
+        }
+        val distinct = sorted.distinctBy { it.id }.toList()
+        val from = (page - 1) * limit
+        if (from >= distinct.size) return emptyList()
+        return distinct.subList(from, minOf(from + limit, distinct.size))
+            .map { cachedPostToAnime(it) }
     }
 
     private fun profileSearchRequest(handle: String, page: Int): Request {
@@ -520,70 +590,9 @@ class TwBox :
         return AnimesPage(entries, !next.isNullOrEmpty())
     }
 
-    private fun localSearchRequest(page: Int, query: String, state: XFilterState): Request {
-        // Intercepted locally (TwboxLocalInterceptor): without an X session, text search only
-        // filters the catalogue index saved by previous parsers. Zero network requests.
-        return GET("https://$TWBOX_LOCAL_HOST/search", headers).newBuilder()
-            .header(HEADER_MODE, MODE_TEXT)
-            .header(HEADER_PAGE, page.toString())
-            .header(HEADER_QUERY, Uri.encode(query.take(MAX_QUERY)))
-            .header(HEADER_FILTERS, encodeFilters(state))
-            .build()
-    }
-
-    private fun parseLocalSearch(response: Response): AnimesPage {
-        val page = response.request.header(HEADER_PAGE)?.toIntOrNull() ?: 1
-        val state = response.request.header(HEADER_FILTERS)?.let(::decodeFilters) ?: XFilterState()
-        response.close()
-        if (page > 1) return AnimesPage(emptyList(), false)
-        val query = Uri.decode(response.request.header(HEADER_QUERY).orEmpty()).trim()
-        val tokens = query.split(TOKEN_SPLIT_REGEX)
-            .map { it.trim().removePrefix("#").lowercase(Locale.US) }
-            .filter { it.isNotEmpty() }
-        if (tokens.isEmpty()) return AnimesPage(emptyList(), false)
-        val cutoff = cutoffSeconds(state)
-        val posts = cachedPosts()
-        val filtered = posts.asSequence()
-            .filter { post ->
-                val contentOk = when (state.content) {
-                    CONTENT_VIDEOS_ONLY -> post.hasVideo
-                    CONTENT_GIFS_ONLY -> post.hasGif && !post.hasVideo
-                    else -> true
-                }
-                val sensitiveOk = state.sensitive == SENSITIVE_SHOW || !post.sensitive
-                val periodOk = cutoff == null || post.created >= cutoff
-                contentOk && sensitiveOk && periodOk
-            }
-            .filter { post ->
-                val haystack = post.searchText.lowercase(Locale.US)
-                tokens.all { haystack.contains(it) }
-            }
-        val sorted = if (state.sort == SORT_LATEST) {
-            filtered.sortedByDescending { it.created }
-        } else {
-            filtered.sortedWith(
-                compareByDescending<CachedPost> { it.likes }
-                    .thenByDescending { it.created },
-            )
-        }
-        val matches = sorted.distinctBy { it.id }
-            .take(LOCAL_SEARCH_LIMIT)
-            .map { cachedPostToAnime(it) }
-            .toList()
-        if (matches.isNotEmpty()) {
-            Log.d(TAG, "búsqueda local '$query' -> ${matches.size} de ${posts.size} en caché")
-        }
-        return AnimesPage(matches, false)
-    }
-
     // ============================== Details =============================
 
     override fun animeDetailsRequest(anime: SAnime): Request {
-        if (isLoginHelperUrl(anime.url)) {
-            return GET("https://$TWBOX_LOCAL_HOST/login-helper", headers).newBuilder()
-                .header(HEADER_MODE, MODE_LOGIN)
-                .build()
-        }
         val id = extractStatusId(anime.url)
             ?: throw Exception("URL de publicación no válida: ${anime.url}")
         return apiGet(fxStatusUrl(id)).newBuilder()
@@ -592,10 +601,6 @@ class TwBox :
     }
 
     override fun animeDetailsParse(response: Response): SAnime {
-        if (response.request.header(HEADER_MODE) == MODE_LOGIN) {
-            response.close()
-            return loginHelperAnime()
-        }
         val body = response.use { it.body.string() }
         val parsed = parseFxStatusResponse(body)
         val status = parsed?.status ?: throw Exception(
@@ -605,26 +610,6 @@ class TwBox :
         cachePosts(listOf(status))
         return animeFromStatus(status)
     }
-
-    private fun loginHelperAnime(): SAnime = SAnime.create().apply {
-        url = LOGIN_HELPER_URL
-        title = "Inicia sesión en X para ver tendencias y búsqueda"
-        author = "TWbox"
-        thumbnail_url = ""
-        description = buildString {
-            append("X no permite buscar ni ver el catálogo general (tendencias/explorar) sin sesión: responde 404 a invitados. ")
-            append("Para activar el catálogo general y la búsqueda por texto:\n\n")
-            append("1. Abre el WebView de esta entrada y toca «Iniciar sesión» en x.com.\n")
-            append("2. Vuelve a la fuente y actualiza Populares/Recientes.\n")
-            append("3. Si la app no comparte esas cookies, copia auth_token y ct0 de x.com y pégalas en Ajustes de TWbox → «Sesión de X (cookies)».\n\n")
-            append("Sin sesión siguen funcionando: enlaces o IDs de publicaciones, @cuentas, el catálogo de cuentas de respaldo ")
-            append("y la búsqueda de texto sobre la caché local.")
-        }
-        genre = "Aviso"
-        initialized = true
-    }
-
-    private fun isLoginHelperUrl(url: String): Boolean = url == LOGIN_HELPER_URL
 
     private fun animeFromStatus(status: FxStatus): SAnime {
         val videos = status.playableVideos
@@ -730,7 +715,6 @@ class TwBox :
     // ============================== Episodes ============================
 
     override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> = withContext(Dispatchers.IO) {
-        if (isLoginHelperUrl(anime.url)) return@withContext emptyList()
         val id = extractStatusId(anime.url) ?: run {
             Log.w(TAG, "getEpisodeList sin ID: ${anime.url}")
             return@withContext emptyList()
@@ -765,7 +749,28 @@ class TwBox :
         return if (handle.isNotBlank()) "$numbered · @$handle" else numbered
     }
 
+    /**
+     * Spaces FxTwitter request starts globally (catalogue, search, profiles) to stay well below
+     * the public API's 1000 req/min (≈16.7 req/s) limit; bursts trigger Cloudflare 429/challenges.
+     */
+    private fun paceFxRequest() {
+        val waitMs = synchronized(fxThrottleLock) {
+            val now = System.currentTimeMillis()
+            val slot = maxOf(now, fxNextRequestAt)
+            fxNextRequestAt = slot + FX_MIN_REQUEST_INTERVAL_MS
+            slot - now
+        }
+        if (waitMs > 0) {
+            try {
+                Thread.sleep(waitMs)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
     private fun fetchStatus(id: String): FxStatus? = try {
+        paceFxRequest()
         client.newCall(apiGet(fxStatusUrl(id))).execute().use { response ->
             if (!response.isSuccessful) {
                 Log.w(TAG, "status $id -> HTTP ${response.code}")
@@ -879,83 +884,152 @@ class TwBox :
         val label: String,
     )
 
-    // ========================== X session / API ========================
+    // ==================== Discovery, trends and X API ====================
 
-    private fun mergedCookies(jar: CookieJar): Map<String, String> {
-        val out = linkedMapOf<String, String>()
-        listOf("https://x.com", "https://api.x.com").forEach { base ->
-            runCatching { jar.loadForRequest(base.toHttpUrl()) }.getOrDefault(emptyList()).forEach {
-                out[it.name] = it.value
-            }
+    /**
+     * Finds X video posts for a plain query (already stripped of `filter:video`). Yahoo's video
+     * search with `site:x.com` indexes real X video posts and works without an account; DuckDuckGo
+     * video search and Bing's video search are used as fallbacks when Yahoo fails or has no matches.
+     */
+    private fun discoverVideoRefs(baseQuery: String): List<DdgVideoRef> {
+        val clean = baseQuery.replace(WHITESPACE_REGEX, " ").trim().take(MAX_QUERY)
+        if (clean.isEmpty()) return emptyList()
+        val term = clean.replace(SITE_X_REGEX, " ").replace(WHITESPACE_REGEX, " ").trim()
+        if (term.isEmpty()) return emptyList()
+        val siteQuery = "site:x.com $term video"
+        val fromYahoo = yahooVideoSearch(siteQuery, offset = 1)
+        if (fromYahoo.isNotEmpty()) return fromYahoo
+        val fromDdg = ddgVideoSearch(siteQuery)
+        if (fromDdg.isNotEmpty()) {
+            Log.d(TAG, "Yahoo vacío para '$term'; DDG aportó ${fromDdg.size} refs")
+            return fromDdg
         }
-        out.putAll(parseCookieString(preferences.getString(PREF_X_COOKIES_KEY, "").orEmpty()))
-        return out
+        val fromBing = bingVideoSearch("x.com $term filter:video")
+        if (fromBing.isNotEmpty()) {
+            Log.d(TAG, "Yahoo/DDG vacíos para '$term'; Bing aportó ${fromBing.size} refs")
+        }
+        return fromBing.map { DdgVideoRef(id = it, user = "", title = null, description = null, thumbnail = null) }
     }
 
-    private fun currentXSession(): XSession? {
-        val cookies = mergedCookies(client.cookieJar)
-        val auth = cookies["auth_token"].orEmpty()
-        val ct0 = cookies["ct0"].orEmpty()
-        if (auth.isBlank() || ct0.isBlank()) return null
-        return XSession(auth, ct0)
-    }
+    private fun discoverStatusIds(baseQuery: String): List<String> = discoverVideoRefs(baseQuery).map { it.id }
 
-    private fun xApiHeaders(session: XSession): Headers = Headers.Builder()
-        .add("Authorization", X_BEARER)
-        .add("x-csrf-token", session.ct0)
-        .add("x-twitter-active-user", "yes")
-        .add("x-twitter-client-language", "en")
-        .add("x-twitter-auth-type", "OAuth2Session")
-        .add("content-type", "application/json")
-        .add("Accept", "*/*")
-        .add("Accept-Language", "en-US,en;q=0.9")
-        .add("User-Agent", UA)
-        .add("Referer", "https://x.com/")
-        .add("Origin", "https://x.com")
-        .build()
-
-    private fun searchX(rawQuery: String, product: String, cursor: String?): XSearchResult? {
-        val session = currentXSession() ?: return null
-        val cacheKey = "$product|${cursor.orEmpty()}|$rawQuery"
-        val now = System.currentTimeMillis()
-        synchronized(searchCache) {
-            searchCache[cacheKey]?.let { (time, result) ->
-                if (now - time < SEARCH_CACHE_TTL_MS) return result
-            }
-        }
-        val url = buildXSearchUrl(buildXSearchVariables(rawQuery, product, cursor, isLoggedIn = true))
-        val request = Request.Builder()
-            .url(url)
-            .headers(xApiHeaders(session))
-            .get()
+    /** Yahoo video search lists ~60 X posts per page; `b` is the 1-based result offset. */
+    private fun yahooVideoSearch(query: String, offset: Int = 1): List<DdgVideoRef> {
+        val url = "https://video.search.yahoo.com/search".toHttpUrl().newBuilder()
+            .addQueryParameter("p", query)
+            .addQueryParameter("b", offset.coerceAtLeast(1).toString())
             .build()
-        val result = try {
-            xClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    Log.w(
-                        TAG,
-                        "SearchByRawQuery HTTP ${response.code} (${rawQuery.take(60)}): " +
-                            if (response.code == 404) "sesión caducada o endpoint cambiado" else "error de X",
-                    )
-                    null
-                } else {
-                    parseSearchXResponse(response.body.string())?.also {
-                        Log.d(
-                            TAG,
-                            "X search '${rawQuery.take(50)}' -> ${it.statuses.size} tweets, " +
-                                "cursor=${!it.nextCursor.isNullOrEmpty()}",
-                        )
-                    }
+        for (attempt in 1..YAHOO_MAX_ATTEMPTS) {
+            val html = getText(url, webHeaders)
+            if (html != null) {
+                val refs = parseYahooVideoResults(html)
+                Log.d(TAG, "Yahoo '$query' b$offset -> ${refs.size} refs")
+                return refs
+            }
+            if (attempt < YAHOO_MAX_ATTEMPTS) {
+                try {
+                    Thread.sleep(350L * attempt)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return emptyList()
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "SearchByRawQuery fallo de red", e)
-            null
         }
-        if (result != null) {
-            synchronized(searchCache) { searchCache[cacheKey] = now to result }
+        return emptyList()
+    }
+
+    private fun ddgVideoSearch(query: String): List<DdgVideoRef> {
+        val htmlUrl = "https://duckduckgo.com/".toHttpUrl().newBuilder()
+            .addQueryParameter("q", query)
+            .addQueryParameter("iax", "videos")
+            .addQueryParameter("ia", "videos")
+            .addQueryParameter("kl", DDG_LOCALE)
+            .build()
+        val html = getText(htmlUrl, webHeaders)
+        if (html.isNullOrBlank()) {
+            Log.w(TAG, "DDG HTML vacío para '$query'")
+            return emptyList()
         }
-        return result
+        val vqd = DDG_VQD_REGEX.find(html)?.groupValues?.getOrNull(1)
+        if (vqd.isNullOrBlank()) {
+            Log.w(TAG, "DDG sin vqd para '$query' (${html.length} bytes)")
+            return emptyList()
+        }
+        val apiUrl = "https://duckduckgo.com/v.js".toHttpUrl().newBuilder()
+            .addQueryParameter("l", DDG_LOCALE)
+            .addQueryParameter("o", "json")
+            .addQueryParameter("q", query)
+            .addQueryParameter("vqd", vqd)
+            .addQueryParameter("f", ",,,")
+            .addQueryParameter("p", "1")
+            .build()
+        val body = getText(apiUrl, jsonWebHeaders)
+        if (body.isNullOrBlank()) {
+            Log.w(TAG, "DDG v.js vacío para '$query'")
+            return emptyList()
+        }
+        val refs = parseDdgVideoResults(body)
+        if (refs.isEmpty()) Log.w(TAG, "DDG sin resultados X para '$query' (${body.length} bytes)")
+        return refs
+    }
+
+    private fun bingVideoSearch(query: String): List<String> {
+        val ids = LinkedHashSet<String>()
+        for (first in BING_FIRST_PAGES) {
+            val url = "https://www.bing.com/videos/search".toHttpUrl().newBuilder()
+                .addQueryParameter("q", query)
+                .addQueryParameter("first", first.toString())
+                .addQueryParameter("count", "35")
+                .addQueryParameter("FORM", "HDRSC2")
+                .build()
+            val html = getText(url, webHeaders) ?: continue
+            ids += parseXStatusIdsFromHtml(html)
+            if (ids.size >= BING_ENOUGH_IDS) break
+        }
+        return ids.toList()
+    }
+
+    private fun getText(url: HttpUrl, requestHeaders: Headers): String? = try {
+        client.newCall(GET(url.toString(), requestHeaders)).execute().use { response ->
+            if (!response.isSuccessful) {
+                Log.w(TAG, "GET ${url.host}${url.encodedPath} -> HTTP ${response.code}")
+                null
+            } else {
+                response.body.string()
+            }
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "GET ${url.host}${url.encodedPath}: ${e.message}")
+        null
+    }
+
+    /**
+     * Resolves references to full FxTwitter statuses in original order. Already-cached statuses are
+     * reused; missing ones are fetched concurrently in small batches to stay polite with FxTwitter.
+     * Enrichment is serialised so two pages requesting the same topic at once (Popular and Latest
+     * preloads) share the cache instead of fetching the same status IDs twice.
+     */
+    private fun enrichStatuses(ids: List<String>, limit: Int): List<FxStatus> {
+        val ordered = ids.distinct().take(limit.coerceAtLeast(1))
+        if (ordered.isEmpty()) return emptyList()
+        synchronized(fxEnrichLock) {
+            val missing = ordered.filter { cachedStatus(it) == null }
+            if (missing.isNotEmpty()) {
+                try {
+                    runBlocking {
+                        missing.chunked(FX_FETCH_BATCH).forEach { batch ->
+                            val fetched = coroutineScope {
+                                batch.map { id -> async(Dispatchers.IO) { fetchStatus(id) } }.awaitAll()
+                            }
+                            fetched.forEach { status -> if (status != null) rememberStatus(status) }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "enriquecimiento FxTwitter interrumpido: ${e.message}")
+                }
+            }
+        }
+        return ordered.mapNotNull { cachedStatus(it) }
     }
 
     private fun guestToken(force: Boolean = false): String? {
@@ -972,7 +1046,7 @@ class TwBox :
                 .post("".toRequestBody(null))
                 .build()
             val token = runCatching {
-                guestClient.newCall(request).execute().use { response ->
+                client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) return@use null
                     fxJson.parseToJsonElement(response.body.string())
                         .let { it as? kotlinx.serialization.json.JsonObject }
@@ -1002,7 +1076,7 @@ class TwBox :
             .get()
             .build()
         return runCatching {
-            guestClient.newCall(request).execute().use { response ->
+            client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     Log.w(TAG, "trends HTTP ${response.code}")
                     emptyList()
@@ -1043,82 +1117,7 @@ class TwBox :
         return names
     }
 
-    private fun selectedWoeid(): Int =
-        preferences.getString(PREF_WOEID_KEY, PREF_WOEID_DEFAULT)?.toIntOrNull() ?: PREF_WOEID_DEFAULT.toInt()
-
-    // ============================== Accounts ============================
-
-    private data class CatalogAccount(val target: String, val handle: String?)
-
-    private fun catalogAccounts(): List<CatalogAccount> {
-        val raw = preferences.getString(PREF_ACCOUNTS_KEY, null)
-        if (raw == null) return parseAccounts(DEFAULT_ACCOUNTS)
-        return parseAccounts(raw)
-    }
-
-    private fun parseAccounts(raw: String): List<CatalogAccount> {
-        val out = mutableListOf<CatalogAccount>()
-        val seen = mutableSetOf<String>()
-        raw.lineSequence().forEach { line ->
-            val spec = line.substringBefore('#').trim()
-            if (spec.isEmpty()) return@forEach
-            val noAt = spec.removePrefix("@").trim()
-            val idMatch = ID_SPEC_REGEX.matchEntire(noAt)
-            if (idMatch != null) {
-                val target = "id:${idMatch.groupValues[1]}"
-                if (seen.add(target.lowercase(Locale.US))) {
-                    out += CatalogAccount(target, null)
-                }
-                return@forEach
-            }
-            val handle = when {
-                BARE_HANDLE_REGEX.matches(noAt) -> noAt
-                else -> extractProfileHandle(spec)
-            } ?: return@forEach
-            val target = resolveHandleToId(handle)?.let { "id:$it" } ?: handle
-            if (seen.add(target.lowercase(Locale.US))) {
-                out += CatalogAccount(target, handle)
-            }
-        }
-        return out.take(MAX_ACCOUNTS)
-    }
-
-    private val defaultHandleIds: Map<String, String> by lazy {
-        DEFAULT_ACCOUNTS.lineSequence().mapNotNull { line ->
-            val before = line.substringBefore('#').trim()
-            val comment = line.substringAfter('#', "").trim()
-            val match = ID_SPEC_REGEX.matchEntire(before) ?: return@mapNotNull null
-            val handle = comment.takeWhile { it.isLetterOrDigit() || it == '_' }
-            if (handle.length in 1..15) {
-                handle.lowercase(Locale.US) to match.groupValues[1]
-            } else {
-                null
-            }
-        }.toMap()
-    }
-
-    private fun resolveHandleToId(handle: String): String? {
-        val key = handle.removePrefix("@").trim().lowercase(Locale.US)
-        if (key.isEmpty()) return null
-        defaultHandleIds[key]?.let { return it }
-        val cached = preferences.getString(PREF_HANDLE_IDS_KEY, "").orEmpty()
-        for (line in cached.lineSequence()) {
-            val sep = line.indexOf('=')
-            if (sep > 0 && line.substring(0, sep).trim().equals(key, ignoreCase = true)) {
-                return line.substring(sep + 1).trim().takeIf { it.isNotEmpty() }
-            }
-        }
-        return null
-    }
-
-    @Synchronized
-    private fun rememberHandleId(handle: String, id: String) {
-        val key = handle.removePrefix("@").trim().lowercase(Locale.US)
-        if (key.isEmpty() || id.isBlank() || resolveHandleToId(key) != null) return
-        val previous = preferences.getString(PREF_HANDLE_IDS_KEY, "").orEmpty().trim()
-        val updated = if (previous.isEmpty()) "$key=$id" else "$previous\n$key=$id"
-        preferences.edit().putString(PREF_HANDLE_IDS_KEY, updated).apply()
-    }
+    private fun selectedWoeid(): Int = preferences.getString(PREF_WOEID_KEY, PREF_WOEID_DEFAULT)?.toIntOrNull() ?: PREF_WOEID_DEFAULT.toInt()
 
     // ============================== Helpers =============================
 
@@ -1162,11 +1161,9 @@ class TwBox :
         return if (handle.equals("i", ignoreCase = true)) "" else handle
     }
 
-    private fun profileCursorKey(handle: String, page: Int): String =
-        "cursor_${handle.removePrefix("@").lowercase(Locale.US)}_$page"
+    private fun profileCursorKey(handle: String, page: Int): String = "cursor_${handle.removePrefix("@").lowercase(Locale.US)}_$page"
 
-    private fun profileCursor(handle: String, page: Int): String? =
-        preferences.getString(profileCursorKey(handle, page), null)?.takeIf { it.isNotEmpty() }
+    private fun profileCursor(handle: String, page: Int): String? = preferences.getString(profileCursorKey(handle, page), null)?.takeIf { it.isNotEmpty() }
 
     private fun saveProfileCursor(handle: String, page: Int, cursor: String?) {
         val key = profileCursorKey(handle, page)
@@ -1175,44 +1172,36 @@ class TwBox :
         editor.apply()
     }
 
-    private fun accountsFingerprint(accounts: List<CatalogAccount>): Int =
-        accounts.joinToString("|") { it.target }.hashCode()
-
-    private fun feedIndexKey(mode: String, accounts: List<CatalogAccount>, page: Int): String =
-        "feed_${mode}_${accountsFingerprint(accounts)}_$page"
-
-    private fun feedIndex(mode: String, accounts: List<CatalogAccount>, page: Int): Int? =
-        preferences.getInt(feedIndexKey(mode, accounts, page), -1).takeIf { it >= 0 }
-
-    private fun saveFeedIndex(mode: String, accounts: List<CatalogAccount>, page: Int, index: Int?) {
-        val key = feedIndexKey(mode, accounts, page)
-        val editor = preferences.edit()
-        if (index == null) editor.remove(key) else editor.putInt(key, index)
-        editor.apply()
+    private fun resolveHandleToId(handle: String): String? {
+        val key = handle.removePrefix("@").trim().lowercase(Locale.US)
+        if (key.isEmpty()) return null
+        val cached = preferences.getString(PREF_HANDLE_IDS_KEY, "").orEmpty()
+        for (line in cached.lineSequence()) {
+            val sep = line.indexOf('=')
+            if (sep > 0 && line.substring(0, sep).trim().equals(key, ignoreCase = true)) {
+                return line.substring(sep + 1).trim().takeIf { it.isNotEmpty() }
+            }
+        }
+        return null
     }
 
-    private fun xFeedKey(mode: String, topics: List<String>, page: Int): String =
-        "xfeed_${mode}_${topics.joinToString("|").hashCode()}_$page"
+    @Synchronized
+    private fun rememberHandleId(handle: String, id: String) {
+        val key = handle.removePrefix("@").trim().lowercase(Locale.US)
+        if (key.isEmpty() || id.isBlank() || resolveHandleToId(key) != null) return
+        val previous = preferences.getString(PREF_HANDLE_IDS_KEY, "").orEmpty().trim()
+        val updated = if (previous.isEmpty()) "$key=$id" else "$previous\n$key=$id"
+        preferences.edit().putString(PREF_HANDLE_IDS_KEY, updated).apply()
+    }
 
-    private fun xFeedIndex(mode: String, topics: List<String>, page: Int): Int? =
-        preferences.getInt(xFeedKey(mode, topics, page), -1).takeIf { it >= 0 }
+    private fun xFeedKey(mode: String, topics: List<String>, page: Int): String = "xfeed_${mode}_${topics.joinToString("|").hashCode()}_$page"
+
+    private fun xFeedIndex(mode: String, topics: List<String>, page: Int): Int? = preferences.getInt(xFeedKey(mode, topics, page), -1).takeIf { it >= 0 }
 
     private fun saveXFeedIndex(mode: String, topics: List<String>, page: Int, index: Int?) {
         val key = xFeedKey(mode, topics, page)
         val editor = preferences.edit()
         if (index == null) editor.remove(key) else editor.putInt(key, index)
-        editor.apply()
-    }
-
-    private fun xSearchCursorKey(queryHash: String, page: Int): String = "xcur_${queryHash}_$page"
-
-    private fun xSearchCursor(queryHash: String, page: Int): String? =
-        preferences.getString(xSearchCursorKey(queryHash, page), null)?.takeIf { it.isNotEmpty() }
-
-    private fun saveXSearchCursor(queryHash: String, page: Int, cursor: String?) {
-        val key = xSearchCursorKey(queryHash, page)
-        val editor = preferences.edit()
-        if (cursor.isNullOrEmpty()) editor.remove(key) else editor.putString(key, cursor)
         editor.apply()
     }
 
@@ -1250,6 +1239,7 @@ class TwBox :
             sensitive = status.possibly_sensitive == true,
             hasVideo = videos.any { it.type == "video" },
             hasGif = videos.any { it.type == "gif" },
+            lang = status.lang.orEmpty(),
         )
     }
 
@@ -1265,8 +1255,8 @@ class TwBox :
 
     /**
      * The app can recreate the source instance between calls and wipes cache directories at
-     * will, so the compact catalogue index lives in a small JSON file in the cache dir. It is
-     * what local text search reads, and it survives instance/classloader changes.
+     * will, so the compact catalogue index lives in a small JSON file in the cache dir. It backs
+     * the local search fallback and survives instance/classloader changes.
      */
     private fun cachePosts(statuses: List<FxStatus>) {
         val posts = statuses.mapNotNull { cachedPostOf(it) }
@@ -1320,6 +1310,7 @@ class TwBox :
     }
 
     private fun fetchMediaPage(target: String, cursor: String? = null): FxMediaPage? = try {
+        paceFxRequest()
         client.newCall(apiGet(fxMediaUrl(target, cursor = cursor, count = MEDIA_PAGE_COUNT))).execute().use { response ->
             if (!response.isSuccessful) {
                 Log.w(TAG, "media $target -> HTTP ${response.code}")
@@ -1337,13 +1328,7 @@ class TwBox :
 
     private fun formatCount(value: Long): String = String.format(Locale.US, "%,d", value)
 
-    private fun formatDate(seconds: Long): String =
-        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(seconds * 1000L))
-
-    private fun formatDateOnly(seconds: Long): String =
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date(seconds * 1000L))
+    private fun formatDate(seconds: Long): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(seconds * 1000L))
 
     private fun includeGifs(): Boolean = preferences.getBoolean(PREF_INCLUDE_GIFS_KEY, PREF_INCLUDE_GIFS_DEFAULT)
 
@@ -1359,30 +1344,35 @@ class TwBox :
         SensitiveFilter(),
     )
 
-    private class ContentFilter : AnimeFilter.Select<String>(
-        "Contenido",
-        arrayOf("Vídeos y GIFs", "Solo vídeos", "Solo GIFs"),
-    )
+    private class ContentFilter :
+        AnimeFilter.Select<String>(
+            "Contenido",
+            arrayOf("Vídeos y GIFs", "Solo vídeos", "Solo GIFs"),
+        )
 
-    private class SortFilter : AnimeFilter.Select<String>(
-        "Orden",
-        arrayOf("Populares", "Recientes"),
-    )
+    private class SortFilter :
+        AnimeFilter.Select<String>(
+            "Orden",
+            arrayOf("Populares", "Recientes"),
+        )
 
-    private class PeriodFilter : AnimeFilter.Select<String>(
-        "Fecha",
-        arrayOf("Cualquier fecha", "Últimas 24 h", "Última semana", "Último mes", "Últimos 3 meses", "Último año"),
-    )
+    private class PeriodFilter :
+        AnimeFilter.Select<String>(
+            "Fecha",
+            arrayOf("Cualquier fecha", "Últimas 24 h", "Última semana", "Último mes", "Últimos 3 meses", "Último año"),
+        )
 
-    private class LanguageFilter : AnimeFilter.Select<String>(
-        "Idioma",
-        arrayOf("Cualquiera", "Español", "Inglés"),
-    )
+    private class LanguageFilter :
+        AnimeFilter.Select<String>(
+            "Idioma",
+            arrayOf("Cualquiera", "Español", "Inglés"),
+        )
 
-    private class SensitiveFilter : AnimeFilter.Select<String>(
-        "Contenido sensible",
-        arrayOf("Ocultar", "Mostrar"),
-    )
+    private class SensitiveFilter :
+        AnimeFilter.Select<String>(
+            "Contenido sensible",
+            arrayOf("Ocultar", "Mostrar"),
+        )
 
     private data class XFilterState(
         val content: Int = 0,
@@ -1403,8 +1393,7 @@ class TwBox :
         )
     }
 
-    private fun encodeFilters(state: XFilterState): String =
-        "${state.content},${state.sort},${state.period},${state.language},${state.sensitive}"
+    private fun encodeFilters(state: XFilterState): String = "${state.content},${state.sort},${state.period},${state.language},${state.sensitive}"
 
     private fun decodeFilters(raw: String): XFilterState {
         val parts = raw.split(',')
@@ -1434,42 +1423,19 @@ class TwBox :
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         screen.addPreference(
             EditTextPreference(screen.context).apply {
-                key = PREF_X_COOKIES_KEY
-                title = "Sesión de X (cookies)"
-                summary = if (currentXSession() != null) {
-                    "Sesión detectada: catálogo general por tendencias y búsqueda real activos"
-                } else {
-                    "Sin sesión: X bloquea tendencias y búsqueda. Inicia sesión en el WebView o pega auth_token y ct0"
-                }
-                dialogTitle = "Cookies de x.com"
-                dialogMessage = "Opción fácil: abre cualquier entrada y pulsa WebView; inicia sesión en x.com y vuelve. " +
-                    "La extensión comparte las cookies del WebView de la app.\n\n" +
-                    "Si no se comparten, pega aquí las cookies de x.com (solo hacen falta auth_token y ct0), por ejemplo:\n" +
-                    "auth_token=xxxx; ct0=yyyy\n\n" +
-                    "Se guardan solo en las preferencias locales de esta extensión y solo se envían a x.com."
-                setDefaultValue("")
-                setOnBindEditTextListener { editText ->
-                    editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                    editText.minLines = 3
-                    editText.maxLines = 8
-                    editText.setHorizontallyScrolling(false)
-                }
-            },
-        )
-        screen.addPreference(
-            EditTextPreference(screen.context).apply {
                 key = PREF_TOPICS_KEY
-                title = "Temas del catálogo (con sesión)"
+                title = "Temas del catálogo"
                 val custom = customTopics()
                 summary = if (custom.isEmpty()) {
-                    "Vacío = tendencias de X según la región"
+                    "Vacío = tendencias actuales de X según la región"
                 } else {
                     "${custom.size} tema(s): ${custom.take(3).joinToString(", ")}"
                 }
                 dialogTitle = "Temas del catálogo"
-                dialogMessage = "Con sesión, cada página de Populares/Recientes busca en X uno de estos temas con «filter:video». " +
-                    "Una línea por tema: #etiqueta, texto libre o @usuario (se convierte en from:usuario). " +
-                    "Vacío = usar las tendencias actuales de X. Las líneas que empiezan por // se ignoran."
+                dialogMessage = "Cada página de Populares/Recientes mezcla vídeos de estos temas; no hace falta cuenta de X. " +
+                    "Una línea por tema: #etiqueta, texto libre o @cuenta (también «@cuenta texto» busca desde:cuenta). " +
+                    "Vacío = usar las tendencias actuales de X según la región. " +
+                    "Las líneas que empiezan por // se ignoran."
                 setDefaultValue("")
                 setOnBindEditTextListener { editText ->
                     editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -1487,24 +1453,6 @@ class TwBox :
                 entryValues = PREF_WOEID_VALUES
                 setDefaultValue(PREF_WOEID_DEFAULT)
                 summary = "%s"
-            },
-        )
-        screen.addPreference(
-            EditTextPreference(screen.context).apply {
-                key = PREF_ACCOUNTS_KEY
-                title = "Cuentas de respaldo (solo sin sesión)"
-                summary = "${catalogAccounts().size} cuentas configuradas"
-                dialogTitle = "Cuentas de respaldo"
-                dialogMessage = "Solo se usan cuando no hay sesión de X. Una cuenta por línea: id:12345 (recomendado), " +
-                    "@usuario o enlace al perfil. Las líneas que empiezan por # son comentarios. " +
-                    "Si lo dejas vacío o solo con comentarios, sin sesión se mostrará la tarjeta para iniciar sesión en X."
-                setDefaultValue(DEFAULT_ACCOUNTS)
-                setOnBindEditTextListener { editText ->
-                    editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                    editText.minLines = 8
-                    editText.maxLines = 20
-                    editText.setHorizontallyScrolling(false)
-                }
             },
         )
         screen.addPreference(
@@ -1544,20 +1492,26 @@ class TwBox :
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         private const val MEDIA_PAGE_COUNT = 100
-        private const val FEED_PAGE_LIMIT = 30
-        private const val X_FEED_PAGE_LIMIT = 30
-        private const val X_SEARCH_LIMIT = 40
-        private const val X_TOPIC_ATTEMPTS = 4
-        private const val X_EMPTY_SEARCH_SKIPS = 2
-        private const val LOCAL_SEARCH_LIMIT = 60
+        private const val X_FEED_PAGE_LIMIT = 24
+        private const val CATALOG_TOPICS_PER_PAGE = 2
+        private const val CATALOG_MIN_TOPICS = 2
+        private const val CATALOG_TOPIC_TRIES = 5
+        private const val CATALOG_MIN_PAGE = 12
+        private const val DDG_ENRICH_PER_TOPIC = 14
+        private const val DDG_ENRICH_PER_CUSTOM_TOPIC = 26
+        private const val SEARCH_ENRICH_LIMIT = 36
+        private const val SEARCH_PAGE_LIMIT = 24
+        private const val SEARCH_CACHE_SIZE = 16
+        private const val SEARCH_CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val FX_FETCH_BATCH = 8
+        private const val FX_MIN_REQUEST_INTERVAL_MS = 85L
+        private const val MAX_EMPTY_PAGE_SKIPS = 3
         private const val MAX_QUERY = 400
+        private const val MAX_TOPIC_LENGTH = 80
         private const val MAX_TOPICS = 20
         private const val TITLE_MAX = 110
         private const val MAX_CACHE = 600
         private const val MAX_CACHED_POSTS = 120
-        private const val MAX_ACCOUNTS = 120
-        private const val MAX_FEED_ACCOUNT_SKIPS = 3
-        private const val MAX_EMPTY_PAGE_SKIPS = 3
         private const val POST_CACHE_FILE = "twbox_catalog.json"
 
         private const val CONTENT_VIDEOS_ONLY = 1
@@ -1572,16 +1526,22 @@ class TwBox :
         private const val KIND_HLS = 2
         private const val KIND_OTHER = 3
 
-        private const val PREF_X_COOKIES_KEY = "x_cookies"
         private const val PREF_TOPICS_KEY = "catalog_topics"
         private const val PREF_WOEID_KEY = "trends_region"
         private const val PREF_WOEID_DEFAULT = "23424950"
-        private const val PREF_ACCOUNTS_KEY = "preferred_accounts"
         private const val PREF_INCLUDE_GIFS_KEY = "include_gifs"
         private const val PREF_INCLUDE_GIFS_DEFAULT = true
         private const val PREF_HIDE_SENSITIVE_KEY = "hide_sensitive"
         private const val PREF_HIDE_SENSITIVE_DEFAULT = true
         private const val PREF_HANDLE_IDS_KEY = "handle_ids"
+
+        private const val DDG_LOCALE = "es-es"
+        private const val YAHOO_MAX_ATTEMPTS = 3
+        private val SITE_X_REGEX = Regex("""site:x\.com/?""", RegexOption.IGNORE_CASE)
+        private val DDG_VQD_REGEX = Regex("""vqd=["']?([\d-]+)""")
+        private val FILTER_VIDEO_REGEX = Regex("""\bfilter:video\b""", RegexOption.IGNORE_CASE)
+        private val BING_FIRST_PAGES = intArrayOf(1, 41)
+        private const val BING_ENOUGH_IDS = 40
 
         private val PREF_WOEID_ENTRIES = arrayOf<CharSequence>(
             "España", "México", "Argentina", "Colombia", "Chile", "Perú", "Estados Unidos",
@@ -1594,7 +1554,6 @@ class TwBox :
 
         private const val HEADER_MODE = "X-TWBOX-MODE"
         private const val HEADER_PAGE = "X-TWBOX-PAGE"
-        private const val HEADER_ACCOUNT_INDEX = "X-TWBOX-ACCOUNT-INDEX"
         private const val HEADER_HANDLE = "X-TWBOX-HANDLE"
         private const val HEADER_QUERY = "X-TWBOX-QUERY"
         private const val HEADER_FILTERS = "X-TWBOX-FILTERS"
@@ -1602,19 +1561,13 @@ class TwBox :
 
         private const val MODE_POPULAR = "popular"
         private const val MODE_LATEST = "latest"
-        private const val MODE_X_POPULAR = "xpopular"
-        private const val MODE_X_LATEST = "xlatest"
         private const val MODE_STATUS = "status"
         private const val MODE_PROFILE = "profile"
-        private const val MODE_X_SEARCH = "xsearch"
-        private const val MODE_TEXT = "text"
-        private const val MODE_LOGIN = "login"
-
-        private const val LOGIN_HELPER_URL = "https://x.com/login"
+        private const val MODE_GUEST_SEARCH = "guestsearch"
+        private const val MODE_LOCAL = "localsearch"
 
         private const val GUEST_TOKEN_TTL_MS = 3 * 60 * 60 * 1000L
         private const val TRENDS_CACHE_TTL_MS = 10 * 60 * 1000L
-        private const val SEARCH_CACHE_TTL_MS = 90 * 1000L
 
         private val FALLBACK_TOPICS = listOf(
             "anime", "ciencia", "deportes", "cine", "música", "noticias", "tecnología",
@@ -1622,45 +1575,6 @@ class TwBox :
             "cultura", "animales",
         )
 
-        private val DEFAULT_ACCOUNTS = """
-            # Ciencia y espacio
-            id:11348282 # NASA
-            id:34743251 # SpaceX
-            id:17471979 # NatGeo
-            id:1854812412 # NASARoman
-            id:347420129 # NASA_es
-            id:21436960 # ESA
-            # Noticias
-            id:612473 # BBCNews
-            id:1652541 # Reuters
-            id:51241574 # AP
-            id:759251 # CNN
-            # España
-            id:26729931 # rtve
-            id:22954354 # laSextaTV
-            id:79939248 # antena3com
-            id:31090827 # 20m
-            id:19923515 # abc_es
-            # Deportes
-            id:2557521 # ESPN
-            id:19426551 # NFL
-            id:14872237 # realmadrid
-            # Cine, series y anime
-            id:750751206427860992 # MarvelStudios
-            id:16573941 # Netflix
-            id:20255162 # warnerbros
-            id:67418441 # Disney
-            id:28023330 # Crunchyroll
-            id:17220817 # PrimeVideo
-            # Variado
-            id:177101260 # Rainmaker1973
-            id:17842366 # Discovery
-            id:9695312 # billboard
-            id:783214 # X
-        """.trimIndent()
-
-        private val ID_SPEC_REGEX = Regex("""^(?:id:)?(\d{1,25})$""", RegexOption.IGNORE_CASE)
-        private val BARE_HANDLE_REGEX = Regex("""^[A-Za-z0-9_]{1,15}$""")
         private val AT_HANDLE_REGEX = Regex("""^@([A-Za-z0-9_]{1,15})$""")
         private val PROFILE_URL_REGEX = Regex(
             """^(?:https?://)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})(?:/(?:media|with_replies))?/?(?:[?#].*)?$""",
@@ -1676,7 +1590,7 @@ class TwBox :
         private val EPISODE_INDEX_REGEX = Regex("""#v(\d+)""")
         private val RESOLUTION_PATH_REGEX = Regex("""/(\d{2,4})x(\d{2,4})/""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
-        private val TOKEN_SPLIT_REGEX = Regex("""\s+""")
+        private val DIACRITICS_REGEX = Regex("""\p{Mn}+""")
         private val RESERVED_PROFILE_PATHS = setOf(
             "home", "explore", "search", "notifications", "messages", "i", "settings", "compose",
             "login", "signup", "tos", "privacy", "intent", "share", "hashtag", "about", "jobs",
@@ -1696,11 +1610,15 @@ class TwBox :
         private var guestTokenValue: String? = null
         private var guestTokenTime = 0L
 
+        private val fxThrottleLock = Any()
+        private var fxNextRequestAt = 0L
+        private val fxEnrichLock = Any()
+
         private val trendsLock = Any()
         private val trendsCache = mutableMapOf<Int, Pair<Long, List<String>>>()
 
-        private val searchCache = object : LinkedHashMap<String, Pair<Long, XSearchResult>>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, XSearchResult>>?): Boolean = size > 24
+        private val guestSearchCache = object : LinkedHashMap<String, Pair<Long, List<FxStatus>>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<FxStatus>>>?): Boolean = size > SEARCH_CACHE_SIZE
         }
     }
 }

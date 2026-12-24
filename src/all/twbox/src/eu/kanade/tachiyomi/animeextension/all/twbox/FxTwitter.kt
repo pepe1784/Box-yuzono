@@ -126,6 +126,7 @@ internal data class CachedPost(
     val sensitive: Boolean = false,
     val hasVideo: Boolean = false,
     val hasGif: Boolean = false,
+    val lang: String = "",
 )
 
 /** X/Twitter handle of the author, or an empty string when missing. */
@@ -192,9 +193,9 @@ internal fun parseFxMediaPage(body: String): FxMediaPage? = runCatching {
 }.getOrNull()
 
 /**
- * Answers the extension's own local-search requests without touching the network. Local text
- * search only reads the catalogue index saved by the parsers, so it must stay instant and must
- * not spend FxTwitter requests (ExtYomi's Home also calls search with its recommendation titles).
+ * Answers the extension's own local markers (`twbox.local`) without touching the network. Guest
+ * catalogue and search requests are built with these synthetic URLs; their parsers do the real
+ * discovery on the worker thread started by the app.
  */
 internal class TwboxLocalInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -235,14 +236,30 @@ internal class FxRetryInterceptor(private val maxRetries: Int = 2) : Interceptor
                     response.code >= 500 ||
                     (response.code == 404 && request.url.encodedPath.startsWith("/2/profile/"))
                 if (!retryable || attempt >= maxRetries) return response
+                val retryAfterMs = if (response.code == 429) {
+                    response.header("Retry-After")?.trim()?.toLongOrNull()?.times(1000L)
+                } else {
+                    null
+                }
                 response.close()
-            }
-            attempt++
-            try {
-                Thread.sleep(300L * attempt)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                throw IOException("Reintento interrumpido", e)
+                attempt++
+                // FxTwitter sends Retry-After in seconds on 429; retrying after 300 ms only hits
+                // the same rate-limit window and makes the burst worse.
+                val delayMs = (retryAfterMs ?: (350L * attempt)).coerceIn(250L, 8_000L)
+                try {
+                    Thread.sleep(delayMs)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("Reintento interrumpido", e)
+                }
+            } else {
+                attempt++
+                try {
+                    Thread.sleep(350L * attempt)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("Reintento interrumpido", e)
+                }
             }
         }
     }
