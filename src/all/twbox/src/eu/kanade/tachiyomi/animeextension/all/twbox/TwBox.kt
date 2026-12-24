@@ -181,7 +181,7 @@ class TwBox :
                 feed = feed,
                 deliveryKey = "cat_$mode",
                 want = want,
-                minReady = minOf(want, CATALOG_TOPIC_MIN_READY),
+                minReady = if (feed.adult) want else minOf(want, CATALOG_TOPIC_MIN_READY),
                 maxPumps = CATALOG_TOPIC_PUMPS,
             ) { status -> isCatalogCandidate(status, includeGifs, hideSensitive) }
             if (statuses.isNotEmpty()) {
@@ -398,6 +398,7 @@ class TwBox :
         val feed = getOrCreateFeed("search|${term.lowercase(Locale.US)}", term, catalog = false)
         val pageItems: List<FxStatus>
         val hasNext: Boolean
+        val minReady = if (feed.adult) SEARCH_PAGE_LIMIT else SEARCH_MIN_PAGE_RESULTS
         synchronized(feed) {
             val filterKey = encodeFilters(state)
             val delivered: MutableSet<String> = if (page <= 1) {
@@ -420,7 +421,7 @@ class TwBox :
             var pumps = 0
             while (avail.size < SEARCH_PAGE_LIMIT && pumps < SEARCH_MAX_PUMPS_PER_PAGE) {
                 if (feed.pending.isEmpty() && feed.exhausted) break
-                if (feed.pending.isEmpty() && avail.size >= SEARCH_MIN_PAGE_RESULTS) break
+                if (feed.pending.isEmpty() && avail.size >= minReady) break
                 if (!pumpFeed(feed, FEED_FETCH_BATCH)) break
                 pumps++
                 avail = available()
@@ -808,6 +809,9 @@ class TwBox :
             return direct
         }
         val id = statusIdFromFxResponse(response) ?: return null
+        // Adult statuses fetched in bulk from a profile are already in the companion cache; reuse
+        // them instead of paying another FxTwitter 404 + vxTwitter round trip.
+        cachedStatus(id)?.let { return it }
         val fallback = fetchVxStatus(id)
         if (fallback != null) rememberStatus(fallback)
         return fallback
@@ -1042,6 +1046,10 @@ class TwBox :
         val statuses = ArrayList<FxStatus>()
         val statusIds = HashSet<String>()
         val delivered = HashMap<String, MutableSet<String>>()
+        val enqueuedHandles = HashSet<String>()
+        val profileHandles = ArrayDeque<String>()
+        val profileMore = ArrayDeque<Pair<String, String>>()
+        val fetchedProfileCursors = HashSet<String>()
         var yahooActive = !adult
         var yahooOffset = 1
         var ddgDone = adult
@@ -1063,8 +1071,9 @@ class TwBox :
         queryFeedCache.getOrPut(key) {
             val adult = isAdultTerm(term)
             val cap = when {
+                !catalog && adult -> SEARCH_ADULT_DISCOVERY_CAP
+                catalog && adult -> CATALOG_ADULT_DISCOVERY_CAP
                 !catalog -> SEARCH_DISCOVERY_CAP
-                adult -> CATALOG_ADULT_DISCOVERY_CAP
                 else -> CATALOG_DISCOVERY_CAP
             }
             QueryFeed(
@@ -1079,10 +1088,14 @@ class TwBox :
     private fun feedSiteQuery(term: String): String = "site:x.com $term video"
 
     /**
-     * Adds the next discovery source's references to the feed queue: Yahoo b=1, Yahoo b=61,
-     * DuckDuckGo, then Bing video pages for every term/template/page combination (terms
-     * interleaved so the first pages of each term arrive quickly). Returns true if at least one new
-     * ID was queued.
+     * Adds discovery work to the feed queue:
+     * - normal feeds: Yahoo b=1, Yahoo b=61, DuckDuckGo, then Bing video pages (IDs are resolved one
+     *   by one with FxTwitter);
+     * - adult feeds: Bing pages first collect author handles, then FxTwitter's profile media
+     *   endpoint fetches those accounts' videos in bulk. FxTwitter's `/2/status/<id>` tombstones
+     *   adult posts, but `/2/profile/<handle>/media` still returns them with full formats, which
+     *   gives many real +18 videos per request instead of per-status vxTwitter failures.
+     * Returns true when pending IDs were queued or profile statuses were appended.
      */
     private fun fillFeedPending(feed: QueryFeed): Boolean {
         while (!feed.exhausted) {
@@ -1112,12 +1125,58 @@ class TwBox :
                 if (rawRefs.isNotEmpty() && enqueueRefs(feed, prefilterRefs(rawRefs, feed.term))) return true
                 continue
             }
+            if (feed.profileHandles.isNotEmpty()) {
+                val handle = feed.profileHandles.removeFirst()
+                feed.discoveryRequests++
+                val userId = lookupUserId(handle)
+                if (userId == null) {
+                    Log.d(TAG, "perfil @$handle omitido: sin id de usuario")
+                    continue
+                }
+                val page = fetchMediaPage("id:$userId")
+                if (page != null) {
+                    val added = appendProfileStatuses(feed, page.results)
+                    if (added > 0) {
+                        page.cursor?.bottom?.takeIf { it.isNotEmpty() }?.let { cursor ->
+                            if (feed.fetchedProfileCursors.add("$handle|$cursor")) {
+                                feed.profileMore.addLast(handle to cursor)
+                            }
+                        }
+                    }
+                    Log.d(TAG, "perfil @$handle (id:$userId) -> ${page.results.size} medios, $added nuevos")
+                    if (added > 0) return true
+                }
+                continue
+            }
+            if (feed.profileMore.isNotEmpty()) {
+                val (handle, cursor) = feed.profileMore.removeFirst()
+                feed.discoveryRequests++
+                val userId = resolveHandleToId(handle)
+                if (userId == null) {
+                    Log.d(TAG, "perfil @$handle cursor omitido: sin id")
+                    continue
+                }
+                val page = fetchMediaPage("id:$userId", cursor)
+                if (page != null) {
+                    val added = appendProfileStatuses(feed, page.results)
+                    if (added > 0) {
+                        page.cursor?.bottom?.takeIf { it.isNotEmpty() }?.let { next ->
+                            if (feed.fetchedProfileCursors.add("$handle|$next")) {
+                                feed.profileMore.addLast(handle to next)
+                            }
+                        }
+                    }
+                    Log.d(TAG, "perfil @$handle (id:$userId cursor) -> ${page.results.size} medios, $added nuevos")
+                    if (added > 0) return true
+                }
+                continue
+            }
             if (feed.bingTerms.isNotEmpty()) {
                 val job = feed.bingJob
                 val termIdx = job % feed.bingTerms.size
                 val afterTerm = job / feed.bingTerms.size
                 val pageIdx = afterTerm % BING_FIRST_PAGES.size
-                val templateIdx = afterTerm / BING_FIRST_PAGES.size
+                val templateIdx = afterTerm / BING_SEARCH_TEMPLATES
                 if (templateIdx >= BING_SEARCH_TEMPLATES) {
                     feed.exhausted = true
                     return false
@@ -1127,10 +1186,18 @@ class TwBox :
                 val bingTerm = feed.bingTerms[termIdx]
                 val query = bingTemplateQuery(templateIdx, bingTerm)
                 val first = BING_FIRST_PAGES[pageIdx]
-                val ids = bingVideoSearchPage(query, first)
-                if (ids.isNotEmpty()) {
-                    val refs = ids.map { id ->
-                        DdgVideoRef(id = id, user = "", title = null, description = null, thumbnail = null)
+                val refs = bingVideoSearchPage(query, first)
+                if (refs.isNotEmpty()) {
+                    if (feed.adult) {
+                        var queued = 0
+                        for (ref in refs) {
+                            val handle = ref.user.trim().lowercase(Locale.US)
+                            if (handle.length in 1..15 && handle != "i" && feed.enqueuedHandles.add(handle)) {
+                                feed.profileHandles.addLast(handle)
+                                queued++
+                            }
+                        }
+                        if (queued > 0) continue
                     }
                     if (enqueueRefs(feed, prefilterRefs(refs, feed.term))) return true
                 }
@@ -1139,6 +1206,35 @@ class TwBox :
             feed.exhausted = true
         }
         return false
+    }
+
+    private fun appendProfileStatuses(feed: QueryFeed, results: List<FxStatus>): Int {
+        var added = 0
+        for (status in results) {
+            if (status.id.isBlank() || status.playableVideos.isEmpty()) continue
+            if (feed.adult && !isAdultMediaStatus(status)) continue
+            if (feed.statusIds.add(status.id)) {
+                feed.statuses.add(status)
+                rememberStatus(status)
+                added++
+            }
+        }
+        return added
+    }
+
+    /**
+     * Keeps profile-media bulk results adult for adult queries: accepts posts flagged sensitive or
+     * whose own text contains an explicit adult marker. Text-only (not the author bio/handle) so
+     * accounts with adult-sounding names but ordinary videos (e.g. interior design) do not fill an
+     * +18 search with normal clips.
+     */
+    private fun isAdultMediaStatus(status: FxStatus): Boolean {
+        if (status.possibly_sensitive == true) return true
+        val haystack = normalizeSearch(status.text)
+        if (haystack.isEmpty()) return false
+        if (ADULT_MEDIA_SUBSTRINGS.any { marker -> haystack.contains(marker) }) return true
+        val tokens = haystack.split(ADULT_TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
+        return tokens.any { token -> token in ADULT_MEDIA_TOKENS }
     }
 
     private fun enqueueRefs(feed: QueryFeed, refs: List<DdgVideoRef>): Boolean {
@@ -1153,10 +1249,12 @@ class TwBox :
         return added
     }
 
-    /** Resolves up to [maxIds] queued IDs and appends the resolved statuses to the feed. */
+    /** Resolves up to [maxIds] queued IDs (or fetches the next profile batch) into the feed. */
     private fun pumpFeed(feed: QueryFeed, maxIds: Int): Boolean {
         if (feed.pending.isEmpty()) {
+            val before = feed.statuses.size
             if (!fillFeedPending(feed)) return false
+            if (feed.pending.isEmpty()) return feed.statuses.size > before
         }
         val batch = ArrayList<String>(maxIds)
         while (batch.size < maxIds && feed.pending.isNotEmpty()) {
@@ -1246,7 +1344,7 @@ class TwBox :
         else -> "site:x.com $term video"
     }
 
-    private fun bingVideoSearchPage(query: String, first: Int): List<String> {
+    private fun bingVideoSearchPage(query: String, first: Int): List<DdgVideoRef> {
         val url = "https://www.bing.com/videos/search".toHttpUrl().newBuilder()
             .addQueryParameter("q", query)
             .addQueryParameter("first", first.toString())
@@ -1254,9 +1352,9 @@ class TwBox :
             .addQueryParameter("FORM", "HDRSC2")
             .build()
         val html = getText(url, webHeaders) ?: return emptyList()
-        val ids = parseXStatusIdsFromHtml(html)
-        if (ids.isNotEmpty()) Log.d(TAG, "Bing '$query' first=$first -> ${ids.size} refs")
-        return ids
+        val refs = parseXStatusRefsFromHtml(html)
+        if (refs.isNotEmpty()) Log.d(TAG, "Bing '$query' first=$first -> ${refs.size} refs")
+        return refs
     }
 
     /** Yahoo video search lists ~60 X posts per page; `b` is the 1-based result offset. */
@@ -1529,6 +1627,69 @@ class TwBox :
         val editor = preferences.edit()
         if (cursor.isNullOrEmpty()) editor.remove(key) else editor.putString(key, cursor)
         editor.apply()
+    }
+
+    /**
+     * Resolves a handle to its numeric X user id using the guest UserByScreenName GraphQL query
+     * (same endpoint the x-web client uses for guests). FxTwitter's profile media endpoint only
+     * works by `id:<id>` for sensitive adult accounts; by handle it answers 404.
+     */
+    private fun lookupUserId(handle: String): String? {
+        val key = handle.removePrefix("@").trim().lowercase(Locale.US)
+        if (key.isEmpty()) return null
+        resolveHandleToId(key)?.let { return it }
+        val token = guestToken() ?: return null
+        val vars = """{"screenName":"$key","withIdentity":false,""" +
+            """"__relay_internal__pv__xclientsfeaturesappviewercansendmoneyrelayprovider":false,""" +
+            """"__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider":false}"""
+        val url = X_USER_BY_SCREEN_NAME_URL.toHttpUrl().newBuilder()
+            .addQueryParameter("variables", vars)
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", X_BEARER)
+            .header("x-guest-token", token)
+            .header("x-csrf-token", token)
+            .header("x-twitter-active-user", "yes")
+            .header("x-twitter-client-language", "en")
+            .header("x-twitter-auth-type", "OAuth2Guest")
+            .header("content-type", "application/json")
+            .header("Accept", "*/*")
+            .header("User-Agent", UA)
+            .header("Referer", "https://x.com/")
+            .header("Origin", "https://x.com")
+            .get()
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.d(TAG, "user @$key -> HTTP ${response.code}")
+                    return@use null
+                }
+                val root = fxJson.parseToJsonElement(response.body.string()) as? kotlinx.serialization.json.JsonObject
+                val data = root?.objectOrNull("data")
+                val result = (data?.objectOrNull("user_result_by_screen_name") ?: data?.objectOrNull("user"))
+                    ?.objectOrNull("result")
+                if (result?.stringOrNull("__typename") == "UserUnavailable") {
+                    Log.d(TAG, "user @$key -> UserUnavailable")
+                    return@use null
+                }
+                val id = result?.stringOrNull("rest_id")
+                    ?: result?.stringOrNull("id")
+                    ?: result?.objectOrNull("legacy")?.stringOrNull("id_str")
+                if (id.isNullOrBlank()) {
+                    Log.d(TAG, "user @$key -> sin id")
+                    null
+                } else {
+                    rememberHandleId(key, id)
+                    Log.d(TAG, "user @$key -> id $id")
+                    id
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "user @$key: ${e.message}")
+            null
+        }
     }
 
     private fun resolveHandleToId(handle: String): String? {
@@ -1861,11 +2022,12 @@ class TwBox :
         private const val CATALOG_TOPIC_PUMPS = 12
         private const val CATALOG_FALLBACK_TRIES = 2
         private const val CATALOG_DISCOVERY_CAP = 8
-        private const val CATALOG_ADULT_DISCOVERY_CAP = 28
+        private const val CATALOG_ADULT_DISCOVERY_CAP = 48
         private const val SEARCH_PAGE_LIMIT = 24
         private const val SEARCH_MIN_PAGE_RESULTS = 8
         private const val SEARCH_MAX_PUMPS_PER_PAGE = 14
         private const val SEARCH_DISCOVERY_CAP = 40
+        private const val SEARCH_ADULT_DISCOVERY_CAP = 80
         private const val FEED_FETCH_BATCH = 16
         private const val QUERY_FEED_CACHE_SIZE = 24
         private const val FX_FETCH_BATCH = 8
@@ -1917,6 +2079,24 @@ class TwBox :
             "cachonda", "cachondas", "ninfomana", "puta", "putas", "zorra", "zorras", "xvideos",
             "xnxx", "brazzers",
         )
+        private val ADULT_MEDIA_SUBSTRINGS = listOf(
+            "porn", "xxx", "hentai", "nsfw", "onlyfans", "xvideos", "xnxx", "brazzers",
+            "desnud", "masturb", "cachond", "ninfoman", "erotic", "orgia", "orgasm", "squirt",
+            "escort", "lencer", "gordibuen", "culaso", "culon", "culito", "nalga", "tetas",
+            "verga", "polla", "semen", "corrida", "mamad", "mamand", "cogiendo", "cogida",
+            "cabalg", "excitad", "horny", "blowjob", "deepthroat", "rule34", "r34", "ahegao",
+            "ecchi", "femboy", "bigtits", "bigass", "fatass", "breasts", "gangbang", "threesome",
+            "creampie", "orgy", "cuerpito", "cuerpazo", "pornografia", "sexologia", "shemale",
+            "fuck", "pussy", "dick", "cock", "boobs", "tits", "nude", "nudes", "naked", "topless",
+        )
+        private val ADULT_MEDIA_TOKENS = setOf(
+            "porn", "porno", "sexo", "sexual", "sex", "milf", "fuck", "fucking", "cum", "cumming",
+            "suck", "sucking", "ass", "anal", "bbc", "puta", "putas", "zorra", "zorras", "pija",
+            "chocho", "desnuda", "desnudo", "caliente", "mamada", "mamar", "coger", "cabalgando",
+            "cabalgar", "cuck", "fincuck", "gooner", "plug", "toys", "futa", "trap", "orgasmo",
+            "orgasmos", "tetas", "verga", "vergas", "pene", "penes", "chupar", "chupando", "leche",
+            "gangbang", "creampie", "latina", "latinas", "chibola", "chibolas", "ricota", "ricas",
+        )
 
         private val PREF_WOEID_ENTRIES = arrayOf<CharSequence>(
             "España", "México", "Argentina", "Colombia", "Chile", "Perú", "Estados Unidos",
@@ -1943,6 +2123,8 @@ class TwBox :
 
         private const val GUEST_TOKEN_TTL_MS = 3 * 60 * 60 * 1000L
         private const val TRENDS_CACHE_TTL_MS = 10 * 60 * 1000L
+        private const val X_USER_BY_SCREEN_NAME_URL =
+            "https://api.x.com/graphql/gFItwaarqCVk6mXBeVywRA/UserByScreenName"
 
         private val FALLBACK_TOPICS = listOf(
             "anime", "ciencia", "deportes", "cine", "música", "noticias", "tecnología",

@@ -148,10 +148,12 @@ private fun decodeHtmlEntities(raw: String): String {
 private fun plainHtmlText(raw: String): String = raw.replace(HTML_TAG_REGEX, " ").replace(HTML_SPACES_REGEX, " ").trim()
 
 /**
- * Extracts X status IDs from Discovery HTML (Bing video results, etc.). Bing escapes links inside
- * `mmeta`/JSON blobs and sometimes percent-encodes the slashes, so normalise before matching.
+ * Extracts X status references (ID + author handle) from Discovery HTML (Bing video results, etc.).
+ * Bing escapes links inside `mmeta`/JSON blobs and sometimes percent-encodes the slashes, so
+ * normalise before matching. The author handle is used to pull the account's media timeline from
+ * FxTwitter when the individual status endpoint tombstones adult posts.
  */
-internal fun parseXStatusIdsFromHtml(html: String): List<String> {
+internal fun parseXStatusRefsFromHtml(html: String): List<DdgVideoRef> {
     if (html.isEmpty()) return emptyList()
     val norm = html
         .replace("&quot;", "\"")
@@ -160,8 +162,23 @@ internal fun parseXStatusIdsFromHtml(html: String): List<String> {
         .replace("\\/", "/")
         .replace("%2f", "/", ignoreCase = true)
         .replace("%3a", ":", ignoreCase = true)
-    return STATUS_URL_IN_TEXT_REGEX.findAll(norm).map { it.groupValues[2] }.distinct().toList()
+    val out = LinkedHashMap<String, DdgVideoRef>()
+    for (match in STATUS_URL_IN_TEXT_REGEX.findAll(norm)) {
+        val id = match.groupValues[2]
+        if (!out.containsKey(id)) {
+            out[id] = DdgVideoRef(
+                id = id,
+                user = match.groupValues[1],
+                title = null,
+                description = null,
+                thumbnail = null,
+            )
+        }
+    }
+    return out.values.toList()
 }
+
+internal fun parseXStatusIdsFromHtml(html: String): List<String> = parseXStatusRefsFromHtml(html).map { it.id }
 
 internal fun parseTrendsPlace(body: String): List<String> = runCatching {
     val root = fxJson.parseToJsonElement(body) as? JsonArray ?: return@runCatching emptyList()

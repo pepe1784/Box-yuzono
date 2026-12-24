@@ -1,275 +1,260 @@
 # TWbox — extensión de X/Twitter para ExtYomi (Aniyomi)
 
 Módulo: `src/all/twbox` · paquete `eu.kanade.tachiyomi.animeextension.all.twbox` · clase `.TwBox`
-· `extVersionCode = 6` (v14.6) · id de fuente `3371226858326243875` · `lang = all`.
+· `extVersionCode = 7` (v14.7) · id de fuente `3371226858326243875` · `lang = all`.
 
 Extensión **normal de vídeo** (`AnimeHttpSource` + `ConfigurableAnimeSource`), no `CarouselAnimeSource`.
 
 ## 1. Lo esencial
 
-**No necesita cuenta de X, ni login, ni cookies, ni WebView.** Funciona en invitado:
+**No necesita cuenta de X, ni login, ni cookies, ni WebView.**
 
 | Uso | Cómo funciona |
 | --- | --- |
-| Populares / Recientes | Tendencias actuales de X por región (o «Temas del catálogo») → búsqueda de vídeos de Yahoo con `site:x.com <tema> video` → ficha de cada post con FxTwitter `/2/status/<id>` (y vxTwitter si FxTwitter la da por no disponible) |
-| Búsqueda de texto | Yahoo `site:x.com <texto> video` → prefiltro por título/descripción → resolución → filtros locales; si Yahoo/DDG no dan nada, páginas de Bing |
-| Búsqueda para adultos | Detección de términos adultos → se salta Yahoo/DDG (devuelven 0 para términos explícitos) → Bing con expansión de términos → FxTwitter/vxTwitter; contenido sensible mostrado por defecto |
-| Enlace/ID de publicación | FxTwitter `/2/status/<id>`; si es tombstone/404 (adulto), vxTwitter (directo → Jina → AllOrigins) |
+| Populares / Recientes | Tendencias actuales de X por región (o «Temas del catálogo») → Yahoo `site:x.com <tema> video` → FxTwitter `/2/status/<id>` (o vxTwitter si hace falta) |
+| Búsqueda de texto | Yahoo `site:x.com <texto> video` → prefiltro por título/descripción → resolución → filtros locales; si no hay nada, DuckDuckGo y Bing |
+| Búsqueda para adultos | Se salta Yahoo/DDG (devuelven 0) → Bing con términos ampliados → **handles de autores** → id numérico con `UserByScreenName` (invitado) → **FxTwitter `/2/profile/id:<id>/media`** en bloque → filtro adulto por texto/sensible |
+| Enlace/ID de publicación | FxTwitter `/2/status/<id>`; si es tombstone/404 (adulto), vxTwitter (directo → Jina → AllOrigins), o la ficha ya cacheada si vino de un perfil |
 | `@usuario` o enlace de perfil | FxTwitter `/2/profile/<handle\|id:...>/media?count=100` con cursor |
 | Reproducción | `media.videos`: MP4 H.264 primero, otros MP4, HLS `m3u8` al final |
-| Paginación | Cada consulta/tema tiene un **feed persistente**: al deslizar se piden páginas nuevas (Yahoo b=1 → b=61 → DDG → Bing) y se excluyen los IDs ya entregados |
+| Paginación | Cada consulta/tema tiene un **feed persistente** con cursor de descubrimiento y IDs entregados: al deslizar se piden páginas nuevas sin repetir |
 
-No se lee ni se envía ninguna cookie de X. En instalaciones que vengan de 14.3/14.4, los ajustes
-antiguos «Sesión de X (cookies)» y «Cuentas de respaldo» quedan en preferencias pero **ya no se usan**
-ni aparecen en Ajustes.
+No se lee ni se envía ninguna cookie de X. Los ajustes antiguos «Sesión de X (cookies)» y «Cuentas
+de respaldo» de 14.3/14.4 ya no se usan ni aparecen en Ajustes.
 
 ## 2. Descubrimiento y API (medido el 24-dic-2026)
 
 ### 2.1 Feeds (`QueryFeed`)
 
-Cada búsqueda o tema del catálogo crea un `QueryFeed` (caché LRU de 24 feeds) con:
+Cada búsqueda o tema crea un `QueryFeed` (caché LRU de 24 feeds):
 
-- `pending`: IDs descubiertos pendientes de resolver.
-- `enqueued` / `attempted` / `statuses`: deduplicación y fichas ya resueltas.
-- `delivered[clave]`: IDs ya entregados a la UI (clave `cat_popular`, `cat_latest` o la tupla de
-  filtros de búsqueda) para que ninguna página repita resultados.
-- Cursor de descubrimiento: Yahoo `b=1`, Yahoo `b=61`, DuckDuckGo y trabajos de Bing.
-- `discoveryCap`: 8 peticiones de descubrimiento por tema normal del catálogo, 28 por tema adulto,
-  40 por búsqueda.
+- `pending`: IDs descubiertos pendientes de resolver (feeds normales).
+- `enqueued` / `attempted` / `statuses` / `statusIds`: deduplicación y fichas resueltas.
+- `delivered[clave]`: IDs ya entregados a la UI (`cat_popular`, `cat_latest` o la tupla de filtros)
+  para que ninguna página repita resultados.
+- `enqueuedHandles`, `profileHandles`, `profileMore`, `fetchedProfileCursors`: cola de perfiles
+  adultos (handle → id → página de medios y cursor).
+- `discoveryCap`: 8 peticiones por tema normal del catálogo, **48** por tema adulto, 40 por búsqueda
+  normal y **80** por búsqueda adulta (cada perfil consume 2: `UserByScreenName` + medios).
 
-Orden de descubrimiento:
-
-1. **Yahoo Vídeos** `GET https://video.search.yahoo.com/search?p=site%3Ax.com+<term>+video&b=1`
-   y luego `b=61` (≈60 posts de X por página; `b=121` ya no devuelve resultados).
-   Cada tarjeta `li#resitem-N` trae la URL de X (`RU=https%3a%2f%2fx.com%2f...`), título y
-   descripción; el parser (`parseYahooVideoResults`) los extrae y `prefilterRefs` descarta los que
-   no mencionan los términos de la consulta. HTTP 500 transitorio → 3 intentos (350/700 ms).
-2. **DuckDuckGo vídeos** (solo si Yahoo no dio nada):
+Orden en feeds normales:
+1. **Yahoo Vídeos** `https://video.search.yahoo.com/search?p=site%3Ax.com+<term>+video&b=1` y
+   `b=61` (≈60 posts de X por página; `b=121` ya no da resultados). Cada tarjeta `li#resitem-N`
+   trae URL de X (`RU=https%3a%2f%2fx.com%2f...`), título y descripción; `prefilterRefs` descarta
+   los que no mencionan la consulta. HTTP 500 → 3 intentos (350/700 ms).
+2. **DuckDuckGo vídeos** si Yahoo no dio nada:
    `https://duckduckgo.com/?q=...&iax=videos&ia=videos&kl=es-es` → `vqd` →
    `https://duckduckgo.com/v.js?l=es-es&o=json&q=...&vqd=...&f=,,,&p=1`.
-   Puede devolver portada/403 si limita la IP; es respaldo.
-3. **Bing Vídeos**: 5 plantillas × 5 desplazamientos (`first=1,11,21,31,41`, `count=35`):
-   - `x.com <term>`
-   - `x.com <term> video`
-   - `<term> x.com video`
-   - `x.com <term> filter:video`
-   - `site:x.com <term> video`
-
-   Los términos de `bingTerms` se intercalan (varía el término más rápido, luego `first`, luego la
-   plantilla), de modo que las primeras páginas de cada término llegan pronto. Se normalizan
-   `&quot;`, `&amp;`, `\/`, `%2f`, `%3a` y se extraen URLs `x.com/<usuario>/status/<id>`.
+3. **Bing Vídeos**: 5 plantillas (`x.com <term>`, `x.com <term> video`, `<term> x.com video`,
+   `x.com <term> filter:video`, `site:x.com <term> video`) × 5 desplazamientos
+   (`first=1,11,21,31,41`, `count=35`), con los términos intercalados.
 
 ### 2.2 Hashtags y contenido para adultos
 
-- **Hashtags**: `normalizeDiscoveryTerm` quita `#`, `filter:video` y `site:x.com` antes de buscar.
-  `#gatos` en búsqueda o en «Temas del catálogo» busca `gatos` en Yahoo/Bing (probado: 59 refs en
-  Yahoo para `#gatos`). El `#` se conserva solo como texto visible en la consulta.
+- **Hashtags**: `normalizeDiscoveryTerm` quita `#`, `filter:video` y `site:x.com` antes de buscar
+  (`#gatos` → `gatos`). El `#` solo queda como texto visible de la consulta/tema.
 - **Detección de adultos** (`isAdultTerm`): tokens como `porno`, `porn`, `xxx`, `sexo`, `sexual`,
   `erotico`, `nsfw`, `hentai`, `onlyfans`, `adulto`, `+18/18+`, `desnuda`, `orgia`, `escort`,
   `xvideos`, `xnxx`, `brazzers`, etc. (sin acentos).
-- Si es adulto:
-  - Se saltan Yahoo y DuckDuckGo (devolvían 0 resultados para términos explícitos).
-  - `adultExpansionTerms` amplía términos flojos: `porno` → `porno, porn, xxx, sexo`;
-    `sexo` → `sexo, erotico, porno, porn, xxx`; `hentai` → `hentai, anime hentai`;
-    `onlyfans` → `onlyfans, porno, erotico, porn`; `nsfw` → `nsfw, porno, erotico, porn`;
-    `erotico` → `erotico, porno, porn, sexo`; otro adulto → el término + `porno, erotico, porn, sexo`.
-  - El descubrimiento usa los trabajos de Bing con esos términos.
-- **Filtro «Contenido sensible»**: ahora el orden es **Mostrar** (por defecto) / **Ocultar**. El
-  ajuste de catálogo «Ocultar contenido sensible en Populares/Recientes» también queda
-  **desactivado por defecto**. Con «Ocultar» se descartan `possibly_sensitive = true`.
+- En consultas adultas se saltan Yahoo y DuckDuckGo. `adultExpansionTerms` amplía:
+  `porno` → `porno, porn, xxx, sexo`; `sexo` → `sexo, erotico, porno, porn, xxx`;
+  `hentai` → `hentai, anime hentai`; `onlyfans` → `onlyfans, porno, erotico, porn`;
+  `nsfw` → `nsfw, porno, erotico, porn`; `erotico` → `erotico, porno, porn, sexo`;
+  otro adulto → término + `porno, erotico, porn, sexo`.
+- **Filtro «Contenido sensible»**: orden **Mostrar** (por defecto) / Ocultar. El ajuste del catálogo
+  «Ocultar contenido sensible en Populares/Recientes» también queda desactivado por defecto.
 
-### 2.3 Resolución de publicaciones: FxTwitter + vxTwitter
+### 2.3 Resolución de adultos en bloque (clave de 14.7)
 
-- **FxTwitter** `GET https://api.fxtwitter.com/2/status/<id>`: ficha completa (`text`, `author`,
-  `likes`, `reposts`, `quotes`, `replies`, `views`, `lang`, `created_timestamp`,
-  `possibly_sensitive`, `media.videos` con formatos/calidades y `media.photos`).
-  Límite documentado 1000 req/min por IP; TWbox espacia inicios cada **85 ms (≈11,7/s)** y reintenta
-  429/5xx respetando `Retry-After`.
-- **vxTwitter** `GET https://api.vxtwitter.com/status/<id>` (API heredada): devuelve JSON con
-  `text`, `user_screen_name`, `user_name`, `likes`, `replies`, `retweets`, `date_epoch`, `lang`,
-  `possibly_sensitive` y `media_extended[]` (`type: video|gif|image`, `url` MP4 directa,
-  `thumbnail_url`, `duration_millis`, `size`). Es la vía que recupera muchos posts que FxTwitter
-  contesta como **404/tombstone** (contenido para adultos/restringido por edad).
-  - Cabeceras tipo navegador (`sec-ch-ua`, `Sec-Fetch-*`, `Referer/Origin` de vxtwitter) para pasar
-    mejor Cloudflare.
-  - Peticiones a vx espaciadas cada **300 ms (≈3,3/s)** y **solo** cuando el feed es adulto o se
-    abre un enlace/ficha directamente. Los feeds normales no gastan peticiones vx en posts 404.
-  - Si la respuesta directa es HTTP 200 con HTML/JSON inválido (página «Failed to scan your link!»
-    de vxTwitter: post borrado/privado/no disponible), se da por no disponible y **no** se prueban
-    proxies.
-  - Si la llamada directa falla por HTTP no-2xx/red (p. ej. challenge 403 de Cloudflare):
-    1. **r.jina.ai**: `GET https://r.jina.ai/https://api.vxtwitter.com/status/<id>`; devuelve un
-       wrapper JSON con el JSON de vx dentro de `data.content` (`parseJinaVxStatusResponse`).
-    2. **AllOrigins**: `GET https://api.allorigins.win/raw?url=<vx url>`; devuelve el JSON original
-       (más lento/inestable; último recurso).
-- Fichas directas (`parseStatusSearch`, `animeDetailsParse`, `videoListParse`) usan la misma cascada
-  FxTwitter → vxTwitter, así que abrir un enlace adulto también funciona.
-- Los `media.videos` de vx se convierten a `FxMediaItem` (`video`/`gif` con formato MP4 y
-  `photo` como imagen), y el resto del flujo (`buildVideoList`, episodios, calidades) es común.
-- `media.videos` = reproducible; `media.photos` = solo imagen. Los posts solo de imágenes no entran
-  al catálogo; enlazados directamente dan ficha «Solo imágenes» con 0 episodios.
-- El cliente OkHttp propio de TWbox **no** usa el interceptor de Cloudflare/WebView de la app: una
-  respuesta 403/429 falla rápido (se registra y se salta) sin abrir prompts.
+FxTwitter `/2/status/<id>` devuelve **404/tombstone** para posts adultos/restringidos, pero:
 
-### 2.4 Tendencias — invitado de X
+1. Los resultados de Bing (`parseXStatusRefsFromHtml`) traen **ID + handle del autor**.
+   Para un feed adulto se encolan los handles (no se intenta resolver cada ID con vxTwitter).
+2. Se resuelve el **id numérico** del usuario con la GraphQL de invitado de X:
+   `GET https://api.x.com/graphql/gFItwaarqCVk6mXBeVywRA/UserByScreenName?variables={"screenName":"<handle>","withIdentity":false,...}`
+   (token de invitado; se lee `data.user_result_by_screen_name.result.rest_id`; los
+   `UserUnavailable` y peticiones sin id se omiten). El resultado se guarda en `handle_ids`.
+3. Con ese id se pide **`GET https://api.fxtwitter.com/2/profile/id:<id>/media?count=100&cursor=...`**.
+   FxTwitter devuelve aquí las publicaciones adultas completas con `media.videos` y formatos (la
+   misma cuenta por handle suele dar 404; por `id:` responde 200). Cada página trae 10–99 medios;
+   el cursor `bottom` se encola para más tarde.
+   Probado: `latamporn18` 17 vídeos, `xvideotrk1` 19, `animevideosx` 14 (todos sensibles),
+   `SakuraHentaiSol` 5, `ditsystar_NSFW` 17, `pervyaltgirl` 6; por handle: 404.
+4. **Filtro adulto por publicación** (`isAdultMediaStatus`): la ficha se acepta si
+   `possibly_sensitive = true` o si el **texto del post** contiene un marcador adulto.
+   - Subcadenas: `porn, xxx, hentai, nsfw, onlyfans, xvideos, xnxx, brazzers, desnud, masturb,
+     cachond, ninfoman, erotic, orgia, orgasm, squirt, escort, lencer, gordibuen, culaso, culon,
+     culito, nalga, tetas, verga, polla, semen, corrida, mamad, mamand, cogiendo, cogida, cabalg,
+     excitad, horny, blowjob, deepthroat, rule34, r34, ahegao, ecchi, femboy, bigtits, bigass,
+     fatass, breasts, gangbang, threesome, creampie, orgy, cuerpito, cuerpazo, ...`
+   - Tokens exactos: `porn, porno, sexo, sexual, sex, milf, fuck, cum, suck, ass, anal, bbc, puta,
+     zorra, pija, desnuda, desnudo, caliente, mamada, mamar, coger, cuck, gooner, plug, toys, futa,
+     trap, orgasmo, tetas, verga, pene, chupar, leche, latina, chibola, ricota, ...`
+   - Solo se mira el texto del post (y `possibly_sensitive`), **no** el nombre/bio/handle de la
+     cuenta: así cuentas con nombre adulto pero vídeos normales (p. ej. `interiorporn1`, diseño de
+     interiores; o spam «Wataa» sin marcadores) no contaminan la búsqueda +18.
+5. Las fichas aceptadas se guardan en `statusCache` y en la caché de catálogo. Al abrir una de ellas,
+   `resolveStatusFromFxResponse` devuelve primero la ficha cacheada (tras el 404 de `/2/status`), sin
+   volver a gastar vxTwitter.
 
-- `POST https://api.x.com/1.1/guest/activate.json` (`Authorization: Bearer <web bearer>`) → `guest_token`.
-- `GET https://api.x.com/1.1/trends/place.json?id=<WOEID>` con `x-guest-token` → `[0].trends[].name`.
+### 2.4 vxTwitter (respaldo para enlaces/fichas directas)
+
+`GET https://api.vxtwitter.com/status/<id>` (API heredada) devuelve JSON con `tweetID`, `text`,
+`user_screen_name`, `user_name`, `likes`, `replies`, `retweets`, `date_epoch`, `lang`,
+`possibly_sensitive` y `media_extended[]` (`type: video|gif|image`, `url` MP4 directa,
+`thumbnail_url`, `duration_millis`, `size`). Se usa cuando FxTwitter `/2/status` falla y la ficha no
+está en caché:
+
+- Cabeceras tipo navegador para Cloudflare; peticiones espaciadas 300 ms y solo en feeds adultos o
+  al abrir un enlace directamente.
+- Respuesta 200 con HTML/JSON inválido («Failed to scan your link!», post borrado/privado) → se da
+  por no disponible y **no** se prueban proxies.
+- HTTP no-2xx/red (p. ej. challenge de Cloudflare): se intenta **r.jina.ai**
+  (`https://r.jina.ai/https://api.vxtwitter.com/status/<id>`, JSON de vx dentro de `data.content`)
+  y, como último recurso, **AllOrigins** (`https://api.allorigins.win/raw?url=<vx url>`, lento).
+
+FxTwitter mantiene un pacing global de 85 ms entre inicios (≈11,7/s) y reintentos 429/5xx
+respetando `Retry-After`. El cliente OkHttp de TWbox es propio (sin el interceptor
+Cloudflare/WebView de la app).
+
+### 2.5 Tendencias — invitado de X
+
+- `POST https://api.x.com/1.1/guest/activate.json` → `guest_token`.
+- `GET https://api.x.com/1.1/trends/place.json?id=<WOEID>` con `x-guest-token`.
 - Regiones: España (23424950, por defecto), México (23424900), Argentina (23424747), Colombia
   (23424787), Chile (23424782), Perú (23424919), EE. UU. (23424977), Venezuela (23424992),
-  Ecuador (23424801), Uruguay (23424880), Mundial (1). Todas respondieron 200 en invitado.
-- Respaldo: `api.fxtwitter.com/2/trends` (devolvió lista vacía en la medición) y `FALLBACK_TOPICS`.
+  Ecuador (23424801), Uruguay (23424880), Mundial (1).
+- Respaldo: `api.fxtwitter.com/2/trends` y `FALLBACK_TOPICS`.
 
 ## 3. Catálogo y búsqueda
 
 ### 3.1 Populares / Recientes
 
-- Temas: `Temas del catálogo` si el usuario escribió alguno; si está vacío, tendencias actuales de X
-  según la región. Las líneas `//` se ignoran. `@cuenta` se convierte en `from:cuenta` para Yahoo y
-  Bing (probado: `site:x.com from:NASA video` devuelve 60 posts de X).
-- Cada página mezcla hasta **2 temas** y cada tema aporta como máximo **12 videos nuevos**
-  (`takeFreshStatuses`, `minReady=8`, hasta 12 pumps). Si un tema no da nada se prueba el siguiente
-  (hasta 5 intentos). Las siguientes páginas siguen con el tema guardado en `xfeed_<modo>_<hash>_<p>`;
-  cuando el tema vuelve a salir (listas largas > 4 temas) su feed continúa desde donde iba:
-  pendientes → Yahoo b=61 → DDG → Bing. Listas cortas (≤4 temas) no ciclan al azar: agotan cada
-  feed y luego pasan al respaldo.
-- **Respaldo cuando no hay nada**: si una página queda vacía (tema/hashtag sin resultados indexados
-  o feed agotado), se intenta hasta 2 temas de `FALLBACK_TOPICS` rotados por modo y página
-  (`anime, ciencia, deportes, cine, música, noticias, tecnología, videojuegos, naturaleza, humor,
-  fútbol, baloncesto, NASA, SpaceX, cultura, animales`) para no mostrar una rejilla vacía.
-- Filtros propios del catálogo: `include_gifs` (GIFs sí/no) y `hide_sensitive` (por defecto
-  **mostrar**). Orden: Populares por `likes + 3·reposts + 2·citas + vistas/50`; Recientes por fecha.
-- Log real de tema: `feed 'Feliz Navidad' (cat_popular): 12 nuevos, pumps=1, fichas=43,
-  pendientes=8, agotado=false`.
+- Temas: `Temas del catálogo` si hay; si no, tendencias actuales de X por región. `//` comenta.
+  `@cuenta` se convierte en `from:cuenta`.
+- Cada página mezcla hasta **2 temas**, con hasta **12 vídeos nuevos** por tema
+  (`takeFreshStatuses`: `want`, `minReady=8`, 12 pumps; en temas adultos `minReady=want`).
+- Las páginas siguientes continúan con el tema guardado en `xfeed_<modo>_<hash>_<p>`; al agotarse
+  un tema, su feed sigue con pendientes → Yahoo b=61 → DDG → Bing → perfiles; si no hay nada se
+  prueban hasta 2 temas de `FALLBACK_TOPICS` rotados por modo y página para no dejar la rejilla
+  vacía. `hasNext` es verdadero mientras haya resultados.
+- Orden: Populares por `likes + 3·reposts + 2·citas + vistas/50`; Recientes por fecha.
 
 ### 3.2 Búsqueda de texto
 
-1. `normalizeDiscoveryTerm` limpia `filter:video`, `site:x.com` y `#`. Si queda vacío → sin resultados.
-2. `parseGuestSearch` obtiene/crea el `QueryFeed` de la consulta (clave `search|<term>`):
-   - Página 1 reinicia el conjunto `delivered` de esa tupla de filtros; las siguientes páginas no.
-   - `available()` = fichas que pasan `applySearchFilters` (contenido, sensible, fecha, idioma) y
-     no están en `delivered`, ordenadas por Populares o Recientes.
-   - Mientras haya menos de 24 disponibles se llama a `pumpFeed` (resuelve hasta 16 IDs del feed):
-     - Si `pending` está vacío y ya hay ≥8 disponibles (`SEARCH_MIN_PAGE_RESULTS`), se corta y se
-       devuelve la página parcial con `hasNext=true`; al deslizar se pedirá la siguiente fuente
-       (p. ej. Yahoo b=61 o la siguiente página de Bing).
-     - Si no hay 8, se sigue descubriendo/resolviendo (hasta 14 pumps por petición).
-   - Los resultados entregados se marcan en `delivered`, así que la página siguiente nunca repite IDs
-     aunque hayan entrado fichas nuevas con más likes/fecha.
-3. Prefiltro: solo se descartan candidatos de Yahoo/DDG cuyo título+descripción no mencionan la
-   consulta (normaliza acentos, `#`, plurales simples). Los candidatos de Bing no traen metadatos y
-   se conservan; no se aplica un segundo filtro de relevancia sobre el texto de la ficha (eso
-   perjudicaba a resultados adultos cuyo texto no contiene literalmente el término buscado).
-4. `applySearchFilters` (local): contenido (Vídeos y GIFs / Solo vídeos / Solo GIFs), sensible
-   (`sensitive != SENSITIVE_HIDE`), fecha (24 h, semana, mes, 3 meses, año) e idioma (`es`/`en`
-   sobre `status.lang`).
-5. Si la página 1 queda vacía y el feed está agotado, se cae a la caché local `twbox_catalog.json`.
+1. `normalizeDiscoveryTerm` limpia la consulta; si queda vacía no hay resultados.
+2. `parseGuestSearch` usa el `QueryFeed` `search|<term>`:
+   - Página 1 reinicia `delivered` para esa tupla de filtros; las demás no.
+   - `available()` = fichas que pasan `applySearchFilters` y no están entregadas, ordenadas por
+     Populares o Recientes.
+   - Mientras haya menos de 24 disponibles se llama a `pumpFeed` (normal: resuelve hasta 16 IDs;
+     adulto: obtiene el siguiente perfil/página). Se corta cuando `pending` está vacío y hay
+     suficiente: **24** en feeds adultos (`minReady=SEARCH_PAGE_LIMIT`) o **8** en normales
+     (`SEARCH_MIN_PAGE_RESULTS`), devolviendo `hasNext=true` para que al deslizar siga con más
+     perfiles / Yahoo b=61 / Bing. Máximo 14 pumps por petición.
+   - Los IDs entregados quedan en `delivered`, así que las páginas siguientes no repiten aunque
+     entren fichas nuevas con más likes/fecha.
+3. Prefiltro Yahoo/DDG (título+descripción deben mencionar la consulta; Bing y perfiles no traen
+   metadatos y se conservan). No hay segundo filtro de texto sobre la ficha, para no descartar
+   resultados adultos válidos.
+4. `applySearchFilters`: contenido (Vídeos y GIFs / Solo vídeos / Solo GIFs), sensible
+   (`Mostrar`/`Ocultar`), fecha (24 h, semana, mes, 3 meses, año) e idioma (`es`/`en`).
+5. Página 1 vacía y feed agotado → caché local `twbox_catalog.json`.
 
-Ejemplo real `#gatos`: Yahoo `site:x.com gatos video` b1 → 59 refs; página 1:
-`fichas=28, entregados=9, pumps=3, resultados=9, más=true, feedAgotado=false`; al deslizar, Yahoo
-b61 → 16 refs y página 2: `fichas=82, entregados=28, pumps=4, resultados=19, más=true` (19 nuevos,
-sin repetir los 9 anteriores).
+Ejemplo real `#gatos` (14.6/14.7): Yahoo `site:x.com gatos video` b1 → 59 refs; p1 9 resultados
+(`más=true`); al deslizar, Yahoo b61 → 16 refs y p2 añadió 19 resultados nuevos (28 entregados).
 
 ### 3.3 Enlaces, IDs y perfiles
 
-- Enlace `x.com/.../status/<id>`, variantes `twitter.com`, `fxtwitter`, `fixupx`, `vxtwitter`, etc.,
-  o ID numérico → ficha directa (FxTwitter → vxTwitter).
-- `@handle` o URL de perfil → medios recientes del perfil con FxTwitter; tras la primera respuesta
-  se guarda `handle=id` en `handle_ids` y las páginas siguientes piden `id:<id>`.
-- Un término suelto como `nasa` ya **no** abre la cuenta: es búsqueda de texto normal.
+- Enlace/ID → FxTwitter `/2/status/<id>`; fallback vxTwitter (directo → Jina → AllOrigins) o ficha
+  cacheada si procede de un perfil.
+- `@handle` o URL de perfil → FxTwitter `/2/profile/<handle|id:...>/media?count=100`; se guarda
+  `handle=id` en `handle_ids`.
+- Un término suelto (`nasa`) ya no abre la cuenta: es búsqueda de texto.
 
 ### 3.4 Caché y persistencia
 
-- `SharedPreferences` de la fuente: `catalog_topics`, `trends_region`, `include_gifs`,
-  `hide_sensitive`, `handle_ids`, `xfeed_*`, `cursor_*`.
-- `cacheDir/twbox_catalog.json`: hasta 120 `CachedPost` (id, url, título, autor, miniatura,
-  descripción, género, `searchText`, fecha, likes, sensible, hasVideo, hasGif, **lang**).
-- Memoria (compañera, sobrevive recreación de instancia): `statusCache` LRU 600, `trendsCache`
-  10 min, `guestToken` 3 h, `queryFeedCache` LRU 24 (estado de paginación), `fxInFlight`
-  (`CompletableDeferred` por ID para no duplicar peticiones concurrentes del mismo post).
+- `SharedPreferences`: `catalog_topics`, `trends_region`, `include_gifs`, `hide_sensitive`,
+  `handle_ids`, `xfeed_*`, `cursor_*`.
+- `cacheDir/twbox_catalog.json`: hasta 120 `CachedPost` (incluye likes y lang).
+- Memoria: `statusCache` LRU 600, `trendsCache` 10 min, `guestToken` 3 h, `queryFeedCache` LRU 24,
+  `fxInFlight` (`CompletableDeferred` por ID para deduplicar peticiones concurrentes).
 
 ## 4. Ajustes (4 apartados)
 
-1. **Temas del catálogo** — vacío = tendencias actuales de X según la región. Una línea por tema:
-   `#etiqueta`, texto libre o `@cuenta` (también `@cuenta texto` → `from:cuenta texto`). `//` comenta.
-2. **Región de tendencias** — lista de 11 regiones/WOEID.
-3. **Incluir GIFs en Populares/Recientes** (por defecto activado).
-4. **Ocultar contenido sensible en Populares/Recientes** (por defecto **desactivado**).
+1. **Temas del catálogo** — vacío = tendencias actuales de X según región. Líneas: `#etiqueta`,
+   texto libre o `@cuenta` (también `@cuenta texto` → `from:cuenta texto`). `//` comenta.
+2. **Región de tendencias** — 11 regiones/WOEID.
+3. **Incluir GIFs en Populares/Recientes** (activado por defecto).
+4. **Ocultar contenido sensible en Populares/Recientes** (desactivado por defecto).
 
-## 5. Filtros de búsqueda (5 selectores visibles en la hoja «Filter»)
+## 5. Filtros de búsqueda (5 selectores en la hoja «Filter»)
 
 - **Contenido**: Vídeos y GIFs / Solo vídeos / Solo GIFs.
 - **Orden**: Populares / Recientes.
-- **Fecha**: cualquier fecha, 24 h, semana, mes, 3 meses, año (filtro local por `created_timestamp`).
-- **Idioma**: Cualquiera / Español / Inglés (filtro local por `lang`).
-- **Contenido sensible**: **Mostrar** (por defecto) / Ocultar.
+- **Fecha**: cualquier fecha, 24 h, semana, mes, 3 meses, año (local por `created_timestamp`).
+- **Idioma**: Cualquiera / Español / Inglés (local por `lang`).
+- **Contenido sensible**: Mostrar (por defecto) / Ocultar.
 
-Todos se aplican localmente sobre las fichas del feed; cambiarlos usa una clave `delivered` distinta
-y recalcula desde las fichas ya resueltas, pidiendo más al feed si hace falta.
+## 6. Fondo de ExtYomi
 
-## 6. Protección contra el fondo de ExtYomi
+ExtYomi 0.4.16 Home llama a `getSearchAnime(1, títuloAnime, ...)` para sugerencias de AniList
+(`StandaloneFeedScreenModel.findLocalEntry` / `findSourceEntry`). `isHomeBackgroundLookup()` detecta
+esas rutas por pila y responde al instante desde la caché local (`MODE_LOCAL`) sin red. En una
+prueba preliminar con 0.4.20 (Home nuevo) se observó que consume páginas del catálogo y no lanza
+búsquedas de texto automáticas; la verificación de 14.6/14.7 se hizo en 0.4.16.
 
-ExtYomi 0.4.16 Home llama a `getSearchAnime(1, títuloAnime, ...)` para cada sugerencia de AniList
-(`StandaloneFeedScreenModel.findLocalEntry` / `findSourceEntry`). Esas ~8 búsquedas automáticas
-disparaban cientos de peticiones FxTwitter en segundos (429/Cloudflare). `isHomeBackgroundLookup()`
-detecta esas dos rutas por pila de llamadas y responde al instante desde la caché local
-(`MODE_LOCAL`), sin red. Las búsquedas normales (pantalla de búsqueda de la fuente o búsqueda inline
-de Home) sí van a red.
+## 7. Verificación
 
-Nota: en una prueba preliminar con ExtYomi **0.4.20** (Home nuevo con filas de Popular/Reciente por
-extensión) se observó que Home consume páginas del catálogo del source y no se lanzaron búsquedas de
-texto automáticas; la verificación completa de 14.6 se hizo en 0.4.16.
+### 14.6 (ExtYomi 0.4.16 x86_64, 24-dic-2026)
 
-Además:
+- Catálogo Populares p1 24 vídeos de `[Feliz Navidad | Feliz Nochebuena]`; al deslizar cargó temas
+  nuevos (`FelizJueves`, `Argentina`, …).
+- `#gatos` normalizado a `gatos`; p1 9 resultados y p2 +19 nuevos.
+- `#porno` con vxTwitter directo resolvió varios posts 404 de FxTwitter; reproducción de un
+  resultado adulto con 4 calidades y pistas de audio cargadas.
+- Proxies probados desde PC: Jina ~0,9 s con JSON en `data.content`; AllOrigins `/raw` JSON
+  original con 5–20 s y algún 522.
 
-- Pacing global FxTwitter (85 ms) y vxTwitter (300 ms); reintentos 429/5xx respetando `Retry-After`.
-- `fetchStatusCoalesced` deduplica peticiones simultáneas del mismo ID (Popular y Reciente pidiendo
-  el mismo tema a la vez comparten resultado).
-- Cliente OkHttp propio sin el interceptor Cloudflare/WebView de la app.
+### 14.7 (perfil en bloque)
 
-## 7. Verificación 14.6 (ExtYomi 0.4.16 x86_64, 24-dic-2026)
-
-- APK release local 14.6 instalada en ExtYomi 0.4.16 (instalación limpia; aviso de actualización a
-  0.4.20 descartado). Ajustes con 4 apartados; hoja de filtros con 5 selectores y «Mostrar» por
-  defecto.
-- Catálogo Populares p1: 24 vídeos de `[Feliz Navidad | Feliz Nochebuena]`; al deslizar se cargaron
-  temas nuevos (`FelizJueves`, `Argentina`, …) con `feed ... 12 nuevos` y resultados distintos.
-- Búsqueda `#gatos`: normalizada a `gatos`; p1 9 resultados con `más=true`; al deslizar se pidió
-  Yahoo b61 (16 refs) y se añadieron 19 resultados nuevos (28 entregados, sin repetir).
-- Búsqueda `#porno` (adulto): detectada como adulta → trabajos de Bing (`x.com porno`, `x.com porn`,
-  `x.com xxx`, `x.com sexo`, …); se mostraron resultados adultos reales en la rejilla y varios posts
-  se resolvieron con `status ... resuelto por vxTwitter (FxTwitter HTTP 404)`. Respuestas «sin
-  ficha» de vx se omitieron sin probar proxies.
-- Reproducción de un resultado adulto de la búsqueda: `vídeo 2129673354089267400 #0 (video) -> 4
-  calidad(es)`, mpv/MediaCodec y `PlayerViewModel: Tracks loaded: subs=0 audio=2`.
-- Hashtag normal y búsqueda normal sin cuenta ya funcionaban en 14.5; se reverificaron con el nuevo
-  feed paginado.
-- Pruebas de proxies desde PC: Jina devolvió el JSON de vx envuelto en `data.content` (~0,9 s por
-  post); AllOrigins `/raw` devolvió el JSON original pero con latencias de 5–20 s y algún 522.
+- **Nivel API (PC, medido)**: FxTwitter `/2/profile/id:<id>/media` devolvió 200 para cuentas
+  adultas (`animevideosx` 14 vídeos sensibles, `latamporn18` 17, `xvideotrk1` 19,
+  `SakuraHentaiSol` 5, `ditsystar_NSFW` 17, `pervyaltgirl` 6); por handle esas mismas cuentas dieron
+  404. `UserByScreenName` de invitado devolvió el id numérico; algunas cuentas son
+  `UserUnavailable` (`AhegaoOnline`, `Hentai_X_Zone`, `Random_guy_0_1`) y se omiten.
+- **Emulador (14.7 en construcción)**: `#porno` encoló handles de Bing, resolvió ids y descargó
+  perfiles en bloque: `@jacobujkz993 (id:…) -> 2 medios`, `@robertokwr913 -> 16 medios`,
+  `@interiorporn1 -> 99 medios, 66 nuevos`; la búsqueda pasó de 18 resultados en p1 a 42 entregados
+  con p2 automática.
+- La prueba anterior detectó dos contaminaciones: `interiorporn1` era una cuenta de diseño de
+  interiores (vídeos normales) y cuentas de spam tipo «Wataa» sin marcadores. Por eso la versión
+  final filtra **solo por `possibly_sensitive` o marcadores en el texto del post**
+  (`isAdultMediaStatus`), y se comprobó sobre las muestras reales: los textos de `latamporn18`
+  contienen `lencería`, `gordibuena`, `culaso`, `verga`, `sexo`, …; `ditsystar_NSFW` usa
+  `#nsfw #rule34 #hentai`; `pervyaltgirl` usa `dick/cum/horny`; `animevideosx` y `SakuraHentaiSol`
+  vienen con `possibly_sensitive=true`; `interiorporn1` («$20m home», «Airbnb in Paris») y los textos
+  «Wataa» quedan fuera.
+- La compilación local release 14.7 y el APK se generaron correctamente; la verificación visual
+  final en emulador de este último filtro quedó pendiente por inestabilidad del emulador tras un
+  cierre inesperado.
 
 ## 8. Limitaciones y riesgos
 
-- X bloquea a invitados su propia búsqueda/exploración (`SearchByRawQuery` y
-  `TweetResultByRestId` devuelven 404/tombstone; comprobado también con el id actual
-  `Rmw8uYjnKGzhFtcqQVlvRQ`). El catálogo y la búsqueda dependen de que Yahoo/Bing/DDG indexen posts
-  de X; la cobertura no es exhaustiva ni en tiempo real y varía por región/tema.
-- **Adultos**: Yahoo y DuckDuckGo devuelven 0 para términos explícitos; la búsqueda adulta depende de
-  Bing y de su expansión de términos. Términos con pocos resultados indexados (`sexo`, `onlyfans`)
-  traen menos videos que `porno`/`hentai`. Los posts que FxTwitter y vxTwitter no pueden recuperar
-  (borrados, privados, «Failed to scan your link!») se omiten.
-- **vxTwitter**: API de terceros con Cloudflare propio y límites estrictos. En algunas redes/IPs la
-  llamada directa desde OkHttp recibe 403/challenge; entonces se usan Jina (límite público de
-  peticiones, ~1 s por post) y AllOrigins (lento/inestable) como respaldo. Todo el flujo vx está
-  espaciado a 300 ms y solo se usa en feeds adultos o al abrir una ficha directamente.
-- FxTwitter: 1000 req/min por IP (compartida si hay varios dispositivos tras la misma IP); posts
-  borrados/protegidos/restringidos (401/404) se saltan. El pacing de 85 ms deja margen.
-- La paginación es finita por feed: Yahoo ofrece dos páginas (b=1 y b=61); después van DDG y las
-  páginas de Bing según `discoveryCap`. Cuando un feed se agota, el catálogo pasa a otros temas o a
-  los temas de respaldo; la búsqueda deja de ofrecer más páginas.
-- El estado de paginación (`QueryFeed`) vive en memoria: si el proceso de la app muere, la siguiente
-  página puede volver a empezar y repetir resultados ya vistos; el catálogo conserva el índice de
-  tema en preferencias, pero no los IDs entregados.
-- La detección del fondo de Home depende de nombres de métodos de ExtYomi 0.4.16; versiones nuevas
-  del Home (0.4.20) cambian ese flujo y podrían requerir revisión.
-- Solo contenido público y uso personal; sin login, cookies, DRM ni contenido redistribuido. TWbox no
-  está afiliada a X Corp., Yahoo, DuckDuckGo, Microsoft, FxEmbed/vxTwitter ni Jina.
+- Yahoo y DuckDuckGo devuelven 0 para términos adultos explícitos; la búsqueda adulta depende de
+  Bing (5 plantillas × 5 páginas × términos ampliados) para descubrir handles. Términos con pocos
+  resultados indexados (`sexo`, `onlyfans`) traerán menos cuentas que `porno`/`hentai`.
+- Muchas cuentas adultas son `UserUnavailable` para invitados o devuelven perfiles sin vídeos;
+  se omiten. Los perfiles suelen traer 10–99 medios; el cursor posterior a veces devuelve 0 y se
+  agota en un intento.
+- El filtro por texto/sensible puede excluir posts adultos sin texto explícito y `sens=false`; es
+  deliberado para no llenar la búsqueda +18 con vídeos normales de cuentas con nombre engañoso.
+- FxTwitter: 1000 req/min por IP; pacing 85 ms. vxTwitter: Cloudflare estricto, pacing 300 ms,
+  solo para fichas directas; si falla, Jina (límite público) y AllOrigins (lento/inestable).
+- La paginación es finita por feed: Yahoo b=1/b=61, DDG y las páginas de Bing/perfiles dentro del
+  `discoveryCap` (8/48/40/80). Al agotarse, el catálogo pasa a otros temas o respaldos y la búsqueda
+  deja de ofrecer más páginas.
+- `QueryFeed` vive en memoria: si el proceso muere, la paginación puede repetir resultados ya
+  vistos; el catálogo conserva el índice de tema en preferencias.
+- Solo contenido público y uso personal; sin login, cookies, DRM ni redistribución. TWbox no está
+  afiliada a X Corp., Yahoo, DuckDuckGo, Microsoft, FxEmbed/vxTwitter ni Jina.
